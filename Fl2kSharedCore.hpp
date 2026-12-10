@@ -252,6 +252,7 @@ public:
 
     bool hasDeviceError() const noexcept { return _deviceError.load(); }
     uint64_t callbackCount() const noexcept { return _callbackCount.load(); }
+    uint8_t activePinMask() const noexcept { return _activePinMask.load(); }
 
 private:
     struct PinRing {

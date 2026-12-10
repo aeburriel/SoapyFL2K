@@ -124,6 +124,7 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
         info["nyquist_zone"] = std::to_string(_chan[channel].nyquistZone.load());
         info["spectral_inversion_compensated"] = _chan[channel].invertQ.load() ? "true" : "false";
         info["sinc_rolloff_db"] = std::to_string(_chan[channel].sincLossDb.load());
+        info["auto_dac_rate"] = _autoDacRate.load() ? "true" : "false";
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
         info["dummy_rx"] = "true";
     }
@@ -265,6 +266,79 @@ SoapySDR::Range SoapyFL2K::getGainRange(const int direction, const size_t channe
     return SoapySDR::Range(0.0, 0.0);
 }
 
+uint32_t SoapyFL2K::computeOptimalDacRate(double rfHz, double preferredHz) noexcept
+{
+    const double pref = std::max(128000000.0, std::min(165000000.0, preferredHz));
+    if (rfHz < 55000000.0) {
+        return static_cast<uint32_t>(std::lround(pref));
+    }
+
+    // Place rfHz at the center of a Nyquist zone: rfHz = (2k + 1) * (fs / 4) -> NCO = fs / 4.
+    // Prefer the lowest oddQuarter (highest fs in [128, 165] MS/s) to minimize sinc roll-off.
+    constexpr double kMinPllHz = 128000000.0;
+    constexpr double kMaxPllHz = 165000000.0;
+
+    for (uint32_t oddQuarter = 1; oddQuarter <= 121; oddQuarter += 2) {
+        const double candFs = (4.0 * rfHz) / static_cast<double>(oddQuarter);
+        if (candFs >= kMinPllHz && candFs <= kMaxPllHz) {
+            return static_cast<uint32_t>(std::lround(candFs));
+        }
+    }
+
+    // Fallback if between low-order harmonic windows (e.g. ~85-95 MHz): pick closest valid lobe center
+    double bestFs = pref;
+    double bestScore = 1e18;
+    for (uint32_t oddQuarter = 1; oddQuarter <= 121; oddQuarter += 2) {
+        const double clamped = std::max(kMinPllHz, std::min(kMaxPllHz, (4.0 * rfHz) / static_cast<double>(oddQuarter)));
+        const double half = 0.5 * clamped;
+        const uint64_t zIdx = static_cast<uint64_t>(std::floor(rfHz / half));
+        const bool even = (((zIdx + 1ULL) & 1ULL) == 0ULL);
+        const double rem = rfHz - (std::floor(rfHz / clamped) * clamped);
+        const double alias = even ? (clamped - rem) : rem;
+        const double distFromQuarter = std::abs(alias - 0.25 * clamped);
+        if (distFromQuarter < bestScore) {
+            bestScore = distFromQuarter;
+            bestFs = clamped;
+        }
+    }
+    return static_cast<uint32_t>(std::lround(bestFs));
+}
+
+void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
+{
+    if (!_autoDacRate.load() || _numTxChannels != 1 || _hostSampleRate.load() >= 7700000.0)
+        return;
+
+    // Do not disturb the shared PLL if another virtual TX channel is currently transmitting
+    const uint8_t activeMask = _core->activePinMask();
+    const uint8_t otherPins = static_cast<uint8_t>(activeMask & ~_claimedPinMask);
+    if (otherPins != 0)
+        return;
+
+    const double curFs = _core->getActualDacRate();
+    if (rfHz >= 55000000.0 && curFs >= 128000000.0 && curFs <= 165000000.0) {
+        const double half = 0.5 * curFs;
+        const uint64_t zIdx = static_cast<uint64_t>(std::floor(rfHz / half));
+        const bool even = (((zIdx + 1ULL) & 1ULL) == 0ULL);
+        const double rem = std::max(0.0, rfHz - (std::floor(rfHz / curFs) * curFs));
+        const double alias = even ? (curFs - rem) : rem;
+        // Hysteresis window [0.18*fs, 0.32*fs]: skip USB PLL retune during fine frequency tuning
+        if (alias >= (0.18 * curFs) && alias <= (0.32 * curFs)) {
+            return;
+        }
+    }
+
+    const uint32_t optHz = computeOptimalDacRate(rfHz, _dacTargetRate.load());
+    if (std::abs(static_cast<double>(optHz) - curFs) >= 500000.0) {
+        SoapySDR::logf(
+            SOAPY_SDR_INFO,
+            "auto_dac_rate: adjusting FL2000 PLL clock to %.3f MS/s for RF=%.3f MHz",
+            static_cast<double>(optHz) / 1e6,
+            rfHz / 1e6);
+        _core->requestDacRate(optHz);
+    }
+}
+
 void SoapyFL2K::updateChannelNco(size_t ch)
 {
     if (ch >= MAX_TX_CHANNELS)
@@ -281,7 +355,6 @@ void SoapyFL2K::updateChannelNco(size_t ch)
         return;
     }
 
-    // Unified integer zone math to avoid floating-point boundary mismatches at >1 GHz
     const double halfFs = 0.5 * fs;
     const uint64_t halfZoneIdx = static_cast<uint64_t>(std::floor(fc / halfFs));
     const uint32_t zone = static_cast<uint32_t>(halfZoneIdx + 1ULL);
@@ -307,41 +380,29 @@ void SoapyFL2K::updateChannelNco(size_t ch)
     if (zone > 1) {
         SoapySDR::logf(
             SOAPY_SDR_INFO,
-            "Channel %s: RF=%.3f MHz -> Nyquist zone %u (NCO=%.3f MHz, invQ=%s, sinc=%.1f dB, ppm=%.1f)",
+            "Channel %s: RF=%.3f MHz -> Nyquist zone %u (DAC=%.2f MS/s, NCO=%.3f MHz, invQ=%s, sinc=%.1f dB, ppm=%.1f)",
             kVgaChannelNames[pin],
             fc / 1e6,
             zone,
+            fs / 1e6,
             basebandAlias / 1e6,
             evenZone ? "YES" : "NO",
             sincLossDb,
             _core->getPpm());
 
-        // Warn when tuning near a DAC sinc null (k * fs) or Nyquist fold edge (k * fs/2)
         const double guardHz = 2500000.0;
-        if (basebandAlias < guardHz || (halfFs - basebandAlias) < guardHz) {
-            // Find an optimal DAC rate in [125, 165] MS/s that places fc near a zone center ((2k+1)*0.25*fs_opt)
-            double bestFs = 150000000.0;
-            double bestDist = 1e18;
-            for (uint32_t oddQuarter = 1; oddQuarter < 80; oddQuarter += 2) {
-                const double candFs = (4.0 * fc) / static_cast<double>(oddQuarter);
-                if (candFs >= 125000000.0 && candFs <= 165000000.0) {
-                    const double dist = std::abs(candFs - 150000000.0);
-                    if (dist < bestDist) {
-                        bestDist = dist;
-                        bestFs = candFs;
-                    }
-                }
-            }
+        if (!_autoDacRate.load() && (basebandAlias < guardHz || (halfFs - basebandAlias) < guardHz)) {
+            const uint32_t bestFs = computeOptimalDacRate(fc, _dacTargetRate.load());
             SoapySDR::logf(
                 SOAPY_SDR_WARNING,
-                "Channel %s: RF=%.3f MHz lies close to a Nyquist boundary/null at DAC=%.2f MS/s (NCO=%.2f MHz). "
-                "Consider setting dac_rate=%.0f (%.2f MS/s) to center the alias lobe and maximize RF power.",
+                "Channel %s: RF=%.3f MHz is near a Nyquist null/boundary at DAC=%.2f MS/s (NCO=%.2f MHz). "
+                "Enable auto_dac_rate=true or set dac_rate=%u (%.2f MS/s) to maximize RF output.",
                 kVgaChannelNames[pin],
                 fc / 1e6,
                 fs / 1e6,
                 basebandAlias / 1e6,
-                std::round(bestFs),
-                bestFs / 1e6);
+                bestFs,
+                static_cast<double>(bestFs) / 1e6);
         }
     }
 }
@@ -367,7 +428,11 @@ void SoapyFL2K::setFrequency(
     }
 
     if (channel < MAX_TX_CHANNELS) {
-        _chan[channel].centerFreq.store(std::max(0.0, frequency));
+        const double clampedRf = std::max(0.0, std::min(MAX_RF_FREQ_HZ, frequency));
+        _chan[channel].centerFreq.store(clampedRf);
+        if (channel == 0) {
+            maybeApplyAutoDacRate(clampedRf);
+        }
         updateChannelNco(channel);
     }
 }
@@ -418,11 +483,14 @@ void SoapyFL2K::setSampleRate(const int direction, const size_t, const double ra
     const double clampedHost = std::max(250000.0, std::min(MAX_DAC_RATE_HZ, rate));
     _hostSampleRate.store(clampedHost);
 
-    const uint32_t hwTarget = (clampedHost < 7700000.0)
-        ? static_cast<uint32_t>(_dacTargetRate.load())
-        : static_cast<uint32_t>(clampedHost);
-
-    _core->requestDacRate(hwTarget);
+    if (clampedHost < 7700000.0 && _autoDacRate.load() && _numTxChannels == 1) {
+        maybeApplyAutoDacRate(_chan[0].centerFreq.load());
+    } else {
+        const uint32_t hwTarget = (clampedHost < 7700000.0)
+            ? static_cast<uint32_t>(_dacTargetRate.load())
+            : static_cast<uint32_t>(clampedHost);
+        _core->requestDacRate(hwTarget);
+    }
 
     for (size_t ch = 0; ch < _numTxChannels; ++ch) {
         updateChannelNco(ch);

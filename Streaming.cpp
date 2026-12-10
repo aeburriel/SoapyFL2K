@@ -42,6 +42,16 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
     dacArg.type = SoapySDR::ArgInfo::FLOAT;
     infos.push_back(dacArg);
 
+    if (_numTxChannels == 1) {
+        SoapySDR::ArgInfo autoDacArg;
+        autoDacArg.key = "auto_dac_rate";
+        autoDacArg.value = "false";
+        autoDacArg.name = "Auto-Optimize DAC Clock for UHF/VHF";
+        autoDacArg.description = "Automatically adjust PLL DAC clock (128-165 MS/s) when single-channel active to avoid Nyquist nulls up to 1.8 GHz";
+        autoDacArg.type = SoapySDR::ArgInfo::BOOL;
+        infos.push_back(autoDacArg);
+    }
+
     if (_numTxChannels == 1 && _basePin == 1) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
@@ -111,11 +121,17 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     }
 
     _autoNyquistConjugate = !(args.count("nyquist_conjugate") && args.at("nyquist_conjugate") == "false");
+    _autoDacRate.store(_numTxChannels == 1 && args.count("auto_dac_rate") && args.at("auto_dac_rate") == "true");
 
     if (args.count("dac_rate")) {
         const double dr = std::stod(args.at("dac_rate"));
         _dacTargetRate.store(std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, dr)));
-        if (_hostSampleRate.load() < 7700000.0) {
+    }
+
+    if (_hostSampleRate.load() < 7700000.0) {
+        if (_autoDacRate.load()) {
+            maybeApplyAutoDacRate(_chan[0].centerFreq.load());
+        } else {
             _core->requestDacRate(static_cast<uint32_t>(_dacTargetRate.load()));
         }
     }
@@ -190,9 +206,12 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
         }
     }
 
-    const uint32_t hwTarget = (_hostSampleRate.load() < 7700000.0)
-        ? static_cast<uint32_t>(_dacTargetRate.load())
-        : static_cast<uint32_t>(_hostSampleRate.load());
+    const bool canAutoClock = _autoDacRate.load() && _numTxChannels == 1 && (_core->activePinMask() == 0);
+    const uint32_t hwTarget = (_hostSampleRate.load() >= 7700000.0)
+        ? static_cast<uint32_t>(_hostSampleRate.load())
+        : (canAutoClock
+                ? computeOptimalDacRate(_chan[0].centerFreq.load(), _dacTargetRate.load())
+                : static_cast<uint32_t>(_dacTargetRate.load()));
     _core->requestDacRate(hwTarget);
 
     if (_core->startPins(mask) < 0) {

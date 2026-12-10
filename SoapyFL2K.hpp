@@ -113,6 +113,8 @@ public:
 private:
     void updateChannelNco(size_t channel);
     size_t mapLogicalToPin(size_t logicalCh) const noexcept;
+    static uint32_t computeOptimalDacRate(double rfHz, double preferredHz) noexcept;
+    void maybeApplyAutoDacRate(double rfHz);
 
     struct ChannelState {
         std::atomic<double> centerFreq { 0.0 };
@@ -162,6 +164,7 @@ private:
     bool _isComplexFormat = true;
     bool _forceDualIq = false;
     bool _autoNyquistConjugate = true;
+    std::atomic<bool> _autoDacRate { false };
 
     std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
     size_t _writeOffset = 0;
