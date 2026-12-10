@@ -42,14 +42,16 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
     dacArg.type = SoapySDR::ArgInfo::FLOAT;
     infos.push_back(dacArg);
 
-    SoapySDR::ArgInfo modeArg;
-    modeArg.key = "vga_mode";
-    modeArg.value = "auto";
-    modeArg.name = "VGA Output Mapping Mode";
-    modeArg.description = "auto (route RF/DC to selected VGA pin) or dual_iq (baseband I->Green, Q->Blue)";
-    modeArg.type = SoapySDR::ArgInfo::STRING;
-    modeArg.options = { "auto", "dual_iq" };
-    infos.push_back(modeArg);
+    if (_numTxChannels == 1 && _basePin == 1) {
+        SoapySDR::ArgInfo modeArg;
+        modeArg.key = "vga_mode";
+        modeArg.value = "auto";
+        modeArg.name = "VGA Output Mapping Mode";
+        modeArg.description = "auto (Direct-RF on Green) or dual_iq (baseband I->Green, Q->Blue)";
+        modeArg.type = SoapySDR::ArgInfo::STRING;
+        modeArg.options = { "auto", "dual_iq" };
+        infos.push_back(modeArg);
+    }
 
     SoapySDR::ArgInfo nyqArg;
     nyqArg.key = "nyquist_conjugate";
@@ -104,8 +106,8 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     }
 
     _forceDualIq = (args.count("vga_mode") && args.at("vga_mode") == "dual_iq");
-    if (_forceDualIq && (!isComplex || chans.size() != 1 || chans[0] != 0)) {
-        throw std::runtime_error("SoapyFL2K: vga_mode=dual_iq requires a single complex stream on channel 0");
+    if (_forceDualIq && (!isComplex || _numTxChannels != 1 || _basePin != 1 || chans.size() != 1 || chans[0] != 0)) {
+        throw std::runtime_error("SoapyFL2K: vga_mode=dual_iq is only supported on virtual channel VGA_G (vchan=1)");
     }
 
     _autoNyquistConjugate = !(args.count("nyquist_conjugate") && args.at("nyquist_conjugate") == "false");
@@ -169,7 +171,7 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     _writeOffset = 0;
 
     // Freeze pin topology for the lifetime of this active stream to prevent hot-switch race crashes
-    _streamDualIq = _isComplexFormat && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq;
+    _streamDualIq = _isComplexFormat && _numTxChannels == 1 && _basePin == 1 && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq;
     _streamSelectedPin = _selectedPin.load();
 
     uint8_t mask = 0;

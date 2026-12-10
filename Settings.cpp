@@ -114,7 +114,7 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
 {
     SoapySDR::Kwargs info;
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
-        const bool iqMode = (_numTxChannels == 1) && _forceDualIq;
+        const bool iqMode = (_numTxChannels == 1) && (_basePin == 1) && _forceDualIq;
         if (iqMode) {
             info["vga_pin"] = "VGA_G (I) + VGA_B (Q)";
         } else {

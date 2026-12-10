@@ -124,9 +124,9 @@ sdrangel --soapy
 5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**.
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
 7. **Pin routing (`RF out`) and conflict protection:**
-   - `[VGA_G (Green)]` and `[VGA_B (Blue)]` are locked to their respective physical DAC pins so multiple SDRangel tabs cannot accidentally collide.
    - `[VGA_R (Red)]` defaults to `VGA_R`, and also offers `VGA_RGB` (clones the signal across all 3 pins when Green and Blue are idle).
-   - Setting `vga_mode=dual_iq` claims **Green (I) + Blue (Q)** (`0x06`), which can run simultaneously alongside a Direct-RF stream on **`VGA_R`** (`0x01`), while safely rejecting conflicting starts on `VGA_G`, `VGA_B`, or `VGA_RGB`.
+   - `[VGA_G (Green)]` and `[VGA_B (Blue)]` are locked to their respective physical DAC pins.
+   - Only `[VGA_G (Green)]` (`vchan=1`) exposes `vga_mode=dual_iq`, claiming **Green (I) + Blue (Q)** (`0x06`) while leaving `[VGA_R (Red)]` (`0x01`) completely free for simultaneous Direct-RF transmission.
 
 ### 2. Multi-Channel Python Example (Synchronous 3-Channel VLF + HF + VHF)
 
