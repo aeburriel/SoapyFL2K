@@ -2,7 +2,7 @@
 
 **SoapyFL2K** is a [SoapySDR](https://github.com/pothosware/SoapySDR) transmitter plugin for inexpensive USB 3.0 to VGA adapters based on the **Fresco Logic FL2000** chipset, powered by [Osmocom `osmo-fl2k`](https://osmocom.org/projects/osmo-fl2k/wiki).
 
-By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, **Blue**) continuously without HSYNC/VSYNC blanking intervals, SoapyFL2K turns a standard USB 3.0 VGA dongle into a wide-band, multi-channel Software-Defined Radio transmitter covering **VLF to VHF (DC up to ~480 MHz)** across multiple Nyquist zones, ready for **SDRangel**, **GNU Radio**, **Pothos**, and **Python/C++** applications.
+By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, **Blue**) continuously without HSYNC/VSYNC blanking intervals, SoapyFL2K turns a standard USB 3.0 VGA dongle into a wide-band, multi-channel Software-Defined Radio transmitter covering **VLF to L-Band (DC up to 1.8 GHz)** across multiple Nyquist zones, ready for **SDRangel**, **GNU Radio**, **Pothos**, and **Python/C++** applications.
 
 ---
 
@@ -15,10 +15,9 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
   - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), or parallel 3-DAC drive (`VGA_RGB`).
   - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired as baseband **`I -> Green`** and **`Q -> Blue`** when `vga_mode=dual_iq` is selected, leaving Red free for simultaneous Direct-RF transmission.
 - **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
-- **Built-in Continuous Linear Upsampler:** Accepts lightweight host baseband sample rates (e.g., `250 kS/s` – `5 MS/s`) and linearly interpolates in real time to `100–165 MS/s` at the physical DAC clock (`dac_rate`), suppressing zero-order-hold alias images with a `sinc^2` roll-off in both Direct-RF and `dual_iq` modes.
-- **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` to `165 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
-- **VLF to VHF Multi-Nyquist Zone Support:** Automatically folds RF frequencies above `dac_rate / 2` and conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) so asymmetric modulations (SSB, WFM Stereo/RDS, QAM) are never spectrally inverted.
-- **PPM Clock Correction:** Full `setFrequencyCorrection()` / `CORR` support compensating both RF NCO carrier frequency and baseband resampler ratio for FL2000 crystal/PLL inaccuracies.
+- **Built-in Continuous Linear Upsampler:** Accepts lightweight host baseband sample rates (e.g., `250 kS/s` – `5 MS/s`) and linearly interpolates in real time to `100–185 MS/s` at the physical DAC clock (`dac_rate`), suppressing zero-order-hold alias images with a `sinc^2` roll-off in both Direct-RF and `dual_iq` modes.
+- **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` up to `185 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
+- **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate`:** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and optionally tunes the FL2000 PLL (`128–165 MS/s`) via `auto_dac_rate` to keep carriers centered near `fs / 4` away from `sinc` nulls.
 
 ---
 
@@ -38,8 +37,10 @@ The FL2000 is an unfiltered 8-bit video DAC with a native **75 Ohm** output impe
 |---|---|---|---|---|---|
 | **VLF / LF / MF** | 3 kHz – 3 MHz | 20 – 80 MS/s | 1st (fundamental) | < 0.1 dB | Low-pass filter |
 | **HF / 6m** | 3 MHz – 60 MHz | 130 – 150 MS/s | 1st (fundamental) | 0.1 – 2.2 dB | Band-specific low-pass filter |
-| **FM / Airband / 2m** | 88 MHz – 146 MHz | 150 – 160 MS/s | 2nd (auto Q-inverted) | 4.5 – 11 dB | Band-pass filter (rejects `dac_rate - f_RF`) |
-| **High VHF / DAB** | 174 MHz – 240 MHz | 140 – 160 MS/s | 3rd | 11 – 16 dB | High-Q band-pass filter |
+| **FM / Airband / 2m** | 88 MHz – 146 MHz | 150 – 160 MS/s (`auto_dac_rate`) | 2nd (auto Q-inverted) | 4.5 – 11 dB | Band-pass filter (rejects `dac_rate - f_RF`) |
+| **High VHF / DAB** | 174 MHz – 240 MHz | 140 – 165 MS/s (`auto_dac_rate`) | 3rd | 11 – 16 dB | High-Q band-pass filter |
+| **UHF (70 cm / ISM)** | 430 – 915 MHz | `auto_dac_rate` (128–165 MS/s) | 6th – 12th | 18 – 25 dB | Narrow band-pass filter + LNA/PA |
+| **L-Band (ADS-B / 23 cm / GPS)** | 1090 – 1800 MHz | `auto_dac_rate` (128–165 MS/s) | 14th – 23rd | 26 – 31 dB | High-Q band-pass filter + amplification |
 
 ---
 
@@ -221,7 +222,8 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `serial` | Device | `fl2k-0-R` | Virtual device serial (`fl2k-<idx>-R\|G\|B` or `fl2k-<idx>-multi`) |
 | `channels` | Device | `1` | Exposed TX channels per device (`1` for independent virtual devices, `3` for synchronous R/G/B) |
 | `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
-| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz when host `SR < 7.7 MS/s` |
+| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR < 7.7 MS/s` |
+| `auto_dac_rate` | Stream (single-ch) | `false` | Automatically adjust PLL clock (`128–165 MS/s`) for RF `>= 55 MHz` when no peer pin is active to avoid `sinc` nulls and center alias lobes near `fs / 4` |
 | `vga_mode` | Stream | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green`, `Q -> Blue`, leaving `Red` free) |
 | `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 

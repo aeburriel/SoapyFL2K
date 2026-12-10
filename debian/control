@@ -26,10 +26,11 @@ Provides:
 Description: Fresco Logic FL2000 TX device support for SoapySDR (ABI 0.8)
  SoapyFL2K enables USB 3.0 to VGA adapters based on the Fresco Logic FL2000
  triple 8-bit DAC to operate as software-defined radio transmitters from
- VLF to VHF. It features SIMD-accelerated (AVX2/NEON) digital upconversion,
- continuous linear upsampling, automatic even Nyquist zone spectral
- inversion compensation, PPM frequency correction, and up to 3 independent
- RF output channels (Red, Green, Blue).
+ VLF to L-Band (up to 1.8 GHz across Nyquist zones). It features
+ SIMD-accelerated (AVX2/NEON) digital upconversion, continuous linear
+ upsampling, automatic even Nyquist zone spectral inversion compensation,
+ optional automatic DAC PLL optimization, PPM frequency correction, and up
+ to 3 independent RF output channels (Red, Green, Blue).
 
 Package: soapysdr-module-fl2k
 Architecture: any
