@@ -6,6 +6,9 @@
 
 #include "SoapyFL2K.hpp"
 
+static const char* kPinLabels[3] = { "VGA_R (Red)", "VGA_G (Green)", "VGA_B (Blue)" };
+static const char* kPinShort[3] = { "R", "G", "B" };
+
 static std::vector<SoapySDR::Kwargs> findFL2K(const SoapySDR::Kwargs& args)
 {
     std::vector<SoapySDR::Kwargs> results;
@@ -19,15 +22,42 @@ static std::vector<SoapySDR::Kwargs> findFL2K(const SoapySDR::Kwargs& args)
         const char* rawName = fl2k_get_device_name(i);
         std::string name = rawName ? rawName : "Fresco Logic FL2000";
 
-        SoapySDR::Kwargs devInfo;
-        devInfo["driver"] = "fl2k";
-        devInfo["index"] = std::to_string(i);
-        devInfo["serial"] = "fl2k-" + std::to_string(i);
-        devInfo["label"] = name + " #" + std::to_string(i) + " (RGB VLF-VHF TX)";
-        if (args.count("channels")) {
-            devInfo["channels"] = args.at("channels");
+        const std::string multiSerial = "fl2k-" + std::to_string(i) + "-multi";
+        const bool wantMulti = (args.count("channels") && std::stoul(args.at("channels")) > 1)
+            || (args.count("serial") && args.at("serial") == multiSerial);
+
+        if (wantMulti) {
+            if (args.count("serial") && args.at("serial") != multiSerial) {
+                continue;
+            }
+            SoapySDR::Kwargs devInfo;
+            devInfo["driver"] = "fl2k";
+            devInfo["index"] = std::to_string(i);
+            devInfo["channels"] = args.count("channels") ? args.at("channels") : "3";
+            devInfo["serial"] = multiSerial;
+            devInfo["label"] = name + " #" + std::to_string(i) + " (3-Ch Synchronous RGB)";
+            results.push_back(devInfo);
+            continue;
         }
-        results.push_back(devInfo);
+
+        for (uint32_t vc = 0; vc < 3; ++vc) {
+            if (args.count("vchan") && std::stoul(args.at("vchan")) != vc) {
+                continue;
+            }
+
+            const std::string vSerial = "fl2k-" + std::to_string(i) + "-" + kPinShort[vc];
+            if (args.count("serial") && args.at("serial") != vSerial) {
+                continue;
+            }
+
+            SoapySDR::Kwargs devInfo;
+            devInfo["driver"] = "fl2k";
+            devInfo["index"] = std::to_string(i);
+            devInfo["vchan"] = std::to_string(vc);
+            devInfo["serial"] = vSerial;
+            devInfo["label"] = name + " #" + std::to_string(i) + " [" + kPinLabels[vc] + "]";
+            results.push_back(devInfo);
+        }
     }
 
     return results;

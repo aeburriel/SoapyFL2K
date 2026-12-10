@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Antonio Eugenio Burriel <aeburriel@gmail.com>
 
 cmake_minimum_required(VERSION 3.16)
-project(SoapyFL2K VERSION 0.2.0 LANGUAGES CXX)
+project(SoapyFL2K VERSION 0.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

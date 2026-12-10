@@ -6,28 +6,23 @@
 
 #pragma once
 
+#include "Fl2kSharedCore.hpp"
 #include <SoapySDR/Device.hpp>
 #include <SoapySDR/Formats.hpp>
 #include <SoapySDR/Logger.hpp>
 #include <SoapySDR/Registry.hpp>
-
-extern "C" {
-#include <osmo-fl2k.h>
-}
-
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 class SoapyFL2K : public SoapySDR::Device {
 public:
-    static constexpr size_t MAX_TX_CHANNELS = 3; // 0 = Red, 1 = Green, 2 = Blue
-    static constexpr size_t NUM_RX_CHANNELS = 1; // Dummy RX channel for SDRangel compatibility
+    static constexpr size_t MAX_TX_CHANNELS = 3;
+    static constexpr size_t NUM_RX_CHANNELS = 1;
 
     explicit SoapyFL2K(const SoapySDR::Kwargs& args);
     ~SoapyFL2K() override;
@@ -114,15 +109,12 @@ public:
     SoapySDR::RangeList getBandwidthRange(const int direction, const size_t channel) const override;
 
 private:
-    static void fl2kCallbackStatic(fl2k_data_info_t* data_info);
-    void fl2kCallback(fl2k_data_info_t* data_info);
     void updateChannelNco(size_t channel);
-    double getEffectiveDacRate() const noexcept;
-    static uint32_t chooseSafeUsbBuffers();
+    size_t mapLogicalToPin(size_t logicalCh) const noexcept;
 
     struct ChannelState {
         std::atomic<double> centerFreq { 0.0 };
-        std::atomic<double> digitalGainDb { 42.0 }; // 42 dB = -6 dBFS (headroom for AM peaks; 48 dB = 0 dBFS)
+        std::atomic<double> digitalGainDb { 42.0 };
         std::atomic<double> bandwidth { 10000000.0 };
         std::atomic<int32_t> gainScaleQ8 { 128 };
         std::atomic<uint32_t> ncoStep { 0 };
@@ -134,31 +126,16 @@ private:
         int32_t prevQ { 0 };
     };
 
-    struct VgaBlock {
-        std::array<std::vector<int8_t>, MAX_TX_CHANNELS> ch;
-        VgaBlock()
-        {
-            for (auto& v : ch)
-                v.assign(FL2K_BUF_LEN, 0);
-        }
-    };
-
-    static constexpr size_t NUM_BUFFERS = 6;
-
     uint32_t _devIndex = 0;
-    size_t _numTxChannels = 1; // 1 by default (SDRangel SO mode); up to 3 via channels=3
-    std::atomic<int> _selectedPin { 0 }; // Single-channel routing: 0=R, 1=G, 2=B, 3=RGB parallel
+    std::shared_ptr<Fl2kSharedCore> _core;
 
-    mutable std::mutex _devMutex;
-    fl2k_dev_t* _dev = nullptr;
-    bool _needsReopen = false;
-    uint32_t _lastTargetRate = 0;
+    size_t _numTxChannels = 1;
+    size_t _basePin = 0;
+    std::atomic<int> _selectedPin { 0 };
 
+    mutable std::mutex _instMutex;
     std::atomic<double> _hostSampleRate { 2000000.0 };
     std::atomic<double> _dacTargetRate { 150000000.0 };
-    std::atomic<double> _actualDacRate { 150000000.0 };
-    std::atomic<double> _freqCorrectionPpm { 0.0 };
-
     std::array<ChannelState, MAX_TX_CHANNELS> _chan;
 
     // Dummy RX state
@@ -166,9 +143,7 @@ private:
     std::atomic<double> _rxCenterFreq { 100000000.0 };
     std::atomic<double> _rxBandwidth { 1000000.0 };
     std::atomic<double> _rxGain { 0.0 };
-    std::string _rxFormat;
     size_t _rxBytesPerElem = 2;
-    bool _rxStreamSetup = false;
     std::atomic<bool> _rxStreamActive { false };
 
     int _txStreamTag = 1;
@@ -176,27 +151,15 @@ private:
 
     bool _streamSetup = false;
     std::atomic<bool> _streamActive { false };
-    std::atomic<bool> _deviceError { false };
+    uint8_t _claimedPinMask = 0;
+    bool _streamDualIq = false;
+    int _streamSelectedPin = 0;
     std::string _streamFormat;
     std::vector<size_t> _activeChannels;
     bool _isComplexFormat = true;
     bool _forceDualIq = false;
     bool _autoNyquistConjugate = true;
 
-    std::vector<VgaBlock> _buffers;
-    std::vector<int8_t> _zeroBuf;
-
-    std::mutex _bufMutex;
-    std::condition_variable _bufCond;
-    std::deque<size_t> _freeQueue;
-    std::deque<size_t> _readyQueue;
-    int _writeIdx = -1;
+    std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
     size_t _writeOffset = 0;
-    int _inFlightIdx = -1;
-    bool _primed = false;
-    std::atomic<uint64_t> _callbackCount { 0 };
-
-    std::mutex _statusMutex;
-    std::condition_variable _statusCond;
-    std::atomic<uint32_t> _underflowEvents { 0 };
 };

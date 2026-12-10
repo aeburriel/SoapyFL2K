@@ -8,42 +8,67 @@
 #include "SoapyFL2K.hpp"
 #include <cmath>
 #include <cstdlib>
-#include <stdexcept>
 
 static const char* kVgaChannelNames[4] = { "VGA_R", "VGA_G", "VGA_B", "VGA_RGB" };
 
 SoapyFL2K::SoapyFL2K(const SoapySDR::Kwargs& args)
-    : _buffers(NUM_BUFFERS)
-    , _zeroBuf(FL2K_BUF_LEN, 0)
 {
+    // SDRangel opens devices passing only "driver" and "serial" (e.g. "fl2k-0-G"),
+    // stripping custom discovery kwargs like "vchan". Parse serial first as fallback.
+    if (args.count("serial")) {
+        const std::string& ser = args.at("serial");
+        if (ser.rfind("fl2k-", 0) == 0 && ser.size() >= 6) {
+            const size_t dash2 = ser.find('-', 5);
+            try {
+                _devIndex = static_cast<uint32_t>(std::stoul(ser.substr(5, dash2 - 5)));
+            } catch (...) {
+            }
+            if (dash2 != std::string::npos && dash2 + 1 < ser.size()) {
+                const char c = ser[dash2 + 1];
+                if (c == 'R')
+                    _basePin = 0;
+                else if (c == 'G')
+                    _basePin = 1;
+                else if (c == 'B')
+                    _basePin = 2;
+            }
+        }
+    }
+
     if (args.count("index")) {
         _devIndex = static_cast<uint32_t>(std::stoul(args.at("index")));
     }
 
+    if (args.count("vchan")) {
+        _basePin = std::min<size_t>(2, std::stoul(args.at("vchan")));
+    }
+    _selectedPin.store(static_cast<int>(_basePin));
+
     const char* envCh = std::getenv("SOAPY_FL2K_CHANNELS");
+    const bool isVirtualSingle = args.count("vchan")
+        || (args.count("serial") && args.at("serial").find("-multi") == std::string::npos);
+
     if (args.count("channels")) {
         const size_t req = std::stoul(args.at("channels"));
         _numTxChannels = std::max<size_t>(1, std::min<size_t>(MAX_TX_CHANNELS, req));
-    } else if (envCh != nullptr) {
+    } else if (!isVirtualSingle && envCh != nullptr) {
         const size_t req = std::stoul(envCh);
         _numTxChannels = std::max<size_t>(1, std::min<size_t>(MAX_TX_CHANNELS, req));
     } else {
         _numTxChannels = 1;
     }
 
-    if (args.count("ppm")) {
-        _freqCorrectionPpm.store(std::stod(args.at("ppm")));
-    }
+    _core = Fl2kSharedCore::acquire(_devIndex);
 
-    int r = fl2k_open(&_dev, _devIndex);
-    if (r < 0 || _dev == nullptr) {
-        throw std::runtime_error("SoapyFL2K: failed to open FL2K device #" + std::to_string(_devIndex));
+    if (args.count("ppm")) {
+        _core->setPpm(std::stod(args.at("ppm")));
     }
 
     SoapySDR::logf(
         SOAPY_SDR_INFO,
-        "SoapyFL2K opened (#%u, exposed TX channels=%zu) - AVX2 SIMD: %s",
+        "SoapyFL2K instance ready (dev #%u, pin=%s, TX channels=%zu) - AVX2 SIMD: %s",
         _devIndex,
+        kVgaChannelNames[_basePin],
         _numTxChannels,
         fl2k_dsp::cpuHasAvx2() ? "ENABLED" : "scalar/NEON");
 
@@ -53,19 +78,16 @@ SoapyFL2K::SoapyFL2K(const SoapySDR::Kwargs& args)
 SoapyFL2K::~SoapyFL2K()
 {
     deactivateStream(reinterpret_cast<SoapySDR::Stream*>(&_txStreamTag), 0, 0);
-
-    std::lock_guard<std::mutex> devLock(_devMutex);
-    if (_dev != nullptr) {
-        fl2k_close(_dev);
-        _dev = nullptr;
-    }
+    _core.reset();
 }
 
-double SoapyFL2K::getEffectiveDacRate() const noexcept
+size_t SoapyFL2K::mapLogicalToPin(size_t logicalCh) const noexcept
 {
-    const double baseDac = std::max(7700000.0, _actualDacRate.load());
-    const double ppm = _freqCorrectionPpm.load();
-    return baseDac * (1.0 + (ppm * 1e-6));
+    if (_numTxChannels == 1) {
+        const int sel = _selectedPin.load();
+        return (sel >= 0 && sel < 3) ? static_cast<size_t>(sel) : _basePin;
+    }
+    return std::min<size_t>(2, logicalCh);
 }
 
 SoapySDR::Kwargs SoapyFL2K::getHardwareInfo(void) const
@@ -73,10 +95,11 @@ SoapySDR::Kwargs SoapyFL2K::getHardwareInfo(void) const
     SoapySDR::Kwargs info;
     info["author"] = "Antonio Eugenio Burriel <aeburriel@gmail.com>";
     info["index"] = std::to_string(_devIndex);
+    info["default_vga_pin"] = kVgaChannelNames[_basePin];
     info["tx_channels_exposed"] = std::to_string(_numTxChannels);
     info["dac_bits"] = "8";
-    info["dac_nominal_rate_hz"] = std::to_string(static_cast<uint64_t>(_actualDacRate.load()));
-    info["freq_correction_ppm"] = std::to_string(_freqCorrectionPpm.load());
+    info["dac_nominal_rate_hz"] = std::to_string(static_cast<uint64_t>(_core->getActualDacRate()));
+    info["freq_correction_ppm"] = std::to_string(_core->getPpm());
     info["simd_avx2"] = fl2k_dsp::cpuHasAvx2() ? "true" : "false";
     info["transfer_block_samples"] = std::to_string(FL2K_BUF_LEN);
     return info;
@@ -91,7 +114,7 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
 {
     SoapySDR::Kwargs info;
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
-        const bool iqMode = (_numTxChannels == 1) && (_forceDualIq || _chan[0].ncoStep.load() == 0);
+        const bool iqMode = (_numTxChannels == 1) && _forceDualIq;
         if (iqMode) {
             info["vga_pin"] = "VGA_G (I) + VGA_B (Q)";
         } else {
@@ -115,7 +138,10 @@ std::vector<std::string> SoapyFL2K::listAntennas(const int direction, const size
 {
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
         if (_numTxChannels == 1) {
-            return { "VGA_R", "VGA_G", "VGA_B", "VGA_RGB" };
+            if (_basePin == 0) {
+                return { "VGA_R", "VGA_RGB" };
+            }
+            return { kVgaChannelNames[_basePin] };
         }
         return { kVgaChannelNames[channel] };
     }
@@ -129,16 +155,17 @@ void SoapyFL2K::setAntenna(const int direction, const size_t channel, const std:
 {
     if (direction != SOAPY_SDR_TX || channel >= _numTxChannels)
         return;
+
     if (_numTxChannels == 1) {
-        // Ignore "NONE" sent by default by SDRangel on startup
-        if (name == "VGA_R")
-            _selectedPin.store(0);
-        else if (name == "VGA_G")
-            _selectedPin.store(1);
-        else if (name == "VGA_B")
-            _selectedPin.store(2);
-        else if (name == "VGA_RGB")
-            _selectedPin.store(3);
+        // Lock virtual channels G and B strictly to their own physical DAC pin
+        if (_basePin == 0) {
+            if (name == "VGA_R")
+                _selectedPin.store(0);
+            else if (name == "VGA_RGB")
+                _selectedPin.store(3);
+        } else {
+            _selectedPin.store(static_cast<int>(_basePin));
+        }
     }
 }
 
@@ -169,10 +196,7 @@ void SoapyFL2K::setFrequencyCorrection(const int direction, const size_t, const 
 {
     if (direction != SOAPY_SDR_TX && direction != SOAPY_SDR_RX)
         return;
-
-    const double clampedPpm = std::max(-2000.0, std::min(2000.0, value));
-    _freqCorrectionPpm.store(clampedPpm);
-
+    _core->setPpm(value);
     for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {
         updateChannelNco(ch);
     }
@@ -180,7 +204,7 @@ void SoapyFL2K::setFrequencyCorrection(const int direction, const size_t, const 
 
 double SoapyFL2K::getFrequencyCorrection(const int, const size_t) const
 {
-    return _freqCorrectionPpm.load();
+    return _core->getPpm();
 }
 
 std::vector<std::string> SoapyFL2K::listGains(const int direction, const size_t channel) const
@@ -245,7 +269,7 @@ void SoapyFL2K::updateChannelNco(size_t ch)
     if (ch >= MAX_TX_CHANNELS)
         return;
 
-    const double fs = getEffectiveDacRate();
+    const double fs = _core->getEffectiveDacRate();
     const double fc = _chan[ch].centerFreq.load();
 
     if (fc <= 0.0 || fs <= 0.0) {
@@ -281,7 +305,7 @@ void SoapyFL2K::updateChannelNco(size_t ch)
             basebandAlias / 1e6,
             evenZone ? "YES" : "NO",
             sincLossDb,
-            _freqCorrectionPpm.load());
+            _core->getPpm());
     }
 }
 
@@ -362,21 +386,7 @@ void SoapyFL2K::setSampleRate(const int direction, const size_t, const double ra
         ? static_cast<uint32_t>(_dacTargetRate.load())
         : static_cast<uint32_t>(clampedHost);
 
-    _lastTargetRate = hwTarget;
-
-    if (_streamActive.load()) {
-        std::lock_guard<std::mutex> devLock(_devMutex);
-        if (_dev != nullptr) {
-            int r = fl2k_set_sample_rate(_dev, hwTarget);
-            if (r < 0) {
-                SoapySDR::logf(SOAPY_SDR_WARNING, "fl2k_set_sample_rate(%u) returned %d", hwTarget, r);
-            }
-            const uint32_t actual = fl2k_get_sample_rate(_dev);
-            _actualDacRate.store(actual > 0 ? static_cast<double>(actual) : static_cast<double>(hwTarget));
-        }
-    } else {
-        _actualDacRate.store(static_cast<double>(hwTarget));
-    }
+    _core->requestDacRate(hwTarget);
 
     for (size_t ch = 0; ch < _numTxChannels; ++ch) {
         updateChannelNco(ch);

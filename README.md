@@ -12,8 +12,8 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
   - **Asynchronous Virtual Devices (default, SDRangel-ready):** Enumerates each physical FL2000 adapter as three independent SoapySDR TX devices (`[VGA_R (Red)]`, `[VGA_G (Green)]`, `[VGA_B (Blue)]`) backed by a reference-counted shared USB DMA engine. You can open three independent TX tabs (`T1`, `T2`, `T3`) in **SDRangel** and start/stop or retune each channel asynchronously without interrupting the other two.
   - **Synchronous 3-Channel Mode (`channels=3`):** Exposes all 3 DACs in a single 3-channel SoapySDR stream for phase-coherent multi-channel transmission in Python or GNU Radio.
 - **`osmo-fl2k`-Compatible VGA Pinout:**
-  - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`).
-  - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired as baseband **`I -> Green`** and **`Q -> Blue`** in `dual_iq` mode (`freq = 0` or `vga_mode=dual_iq`), leaving Red untouched.
+  - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), or parallel 3-DAC drive (`VGA_RGB`).
+  - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired as baseband **`I -> Green`** and **`Q -> Blue`** when `vga_mode=dual_iq` is selected, leaving Red free for simultaneous Direct-RF transmission.
 - **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
 - **Built-in Continuous Linear Upsampler:** Accepts lightweight host baseband sample rates (e.g., `250 kS/s` – `5 MS/s`) and linearly interpolates in real time to `100–165 MS/s` at the physical DAC clock (`dac_rate`), suppressing zero-order-hold alias images with a `sinc^2` roll-off in both Direct-RF and `dual_iq` modes.
 - **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` to `165 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
@@ -123,6 +123,10 @@ sdrangel --soapy
 4. Set **`dac_rate`** in the device stream arguments to a common physical DAC clock, such as **`130000000` – `150000000`** (`130–150 MS/s`).
 5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**.
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
+7. **Pin routing (`RF out`) and conflict protection:**
+   - `[VGA_G (Green)]` and `[VGA_B (Blue)]` are locked to their respective physical DAC pins so multiple SDRangel tabs cannot accidentally collide.
+   - `[VGA_R (Red)]` defaults to `VGA_R`, and also offers `VGA_RGB` (clones the signal across all 3 pins when Green and Blue are idle).
+   - Setting `vga_mode=dual_iq` claims **Green (I) + Blue (Q)** (`0x06`), which can run simultaneously alongside a Direct-RF stream on **`VGA_R`** (`0x01`), while safely rejecting conflicting starts on `VGA_G`, `VGA_B`, or `VGA_RGB`.
 
 ### 2. Multi-Channel Python Example (Synchronous 3-Channel VLF + HF + VHF)
 
@@ -214,10 +218,11 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `driver` | Device | `fl2k` | Selects the SoapyFL2K driver |
 | `index` | Device | `0` | FL2000 USB hardware device index (`0`, `1`, ...) |
 | `vchan` | Device | `0` | Virtual single-channel pin (`0` = Red, `1` = Green, `2` = Blue) |
+| `serial` | Device | `fl2k-0-R` | Virtual device serial (`fl2k-<idx>-R\|G\|B` or `fl2k-<idx>-multi`) |
 | `channels` | Device | `1` | Exposed TX channels per device (`1` for independent virtual devices, `3` for synchronous R/G/B) |
 | `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
 | `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz when host `SR < 7.7 MS/s` |
-| `vga_mode` | Stream | `auto` | `auto` (pin/channel routed, or `I -> Green`, `Q -> Blue` when `freq=0` on Red) or `dual_iq` (`I -> Green`, `Q -> Blue`, leaving `Red` reserved for classic RF) |
+| `vga_mode` | Stream | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green`, `Q -> Blue`, leaving `Red` free) |
 | `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 
 ---

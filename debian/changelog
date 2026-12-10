@@ -1,0 +1,22 @@
+soapyfl2k (0.2.1-1) trixie; urgency=medium
+
+  * Add Fl2kSharedCore reference-counted USB DMA engine with per-pin rings.
+  * Enumerate 3 independent virtual TX devices (VGA_R, VGA_G, VGA_B) with
+    unique serial filtering so SDRangel can transmit on all 3 channels
+    concurrently in Single Output (SO) mode.
+  * Freeze active stream pin topology on stream activation and add atomic
+    pin-mask conflict detection to prevent hot-switch race crashes.
+  * Lock virtual Green and Blue RF out selectors to their physical pins.
+
+ -- Antonio Eugenio Burriel <aeburriel@gmail.com>  Thu, 10 Dec 2026 18:20:00 +0100
+ 
+soapyfl2k (0.2.0-1) trixie; urgency=medium
+
+  * Initial public release for Debian 13 (Trixie).
+  * Support 1-channel antenna-routed TX (SDRangel SO mode) and 3-channel
+    independent RGB TX (CS8, CF32, S8, F32).
+  * Add AVX2 and ARM64 NEON fixed-point NCO and continuous linear upsampler.
+  * Add automatic even Nyquist zone Q-conjugation for VLF-to-VHF operation.
+  * Add PPM frequency correction support (setFrequencyCorrection / CORR).
+
+ -- Antonio Eugenio Burriel <aeburriel@gmail.com>  Wed, 09 Dec 2026 21:55:00 +0100
