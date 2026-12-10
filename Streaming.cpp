@@ -114,7 +114,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
 
     if (args.count("dac_rate")) {
         const double dr = std::stod(args.at("dac_rate"));
-        _dacTargetRate.store(std::max(10000000.0, std::min(165000000.0, dr)));
+        _dacTargetRate.store(std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, dr)));
         if (_hostSampleRate.load() < 7700000.0) {
             _core->requestDacRate(static_cast<uint32_t>(_dacTargetRate.load()));
         }

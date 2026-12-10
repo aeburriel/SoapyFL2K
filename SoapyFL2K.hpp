@@ -21,6 +21,8 @@
 
 class SoapyFL2K : public SoapySDR::Device {
 public:
+    static constexpr double MAX_RF_FREQ_HZ = 1800000000.0; // 1.8 GHz (up to 23rd Nyquist zone)
+    static constexpr double MAX_DAC_RATE_HZ = 185000000.0; // Max overclocked FL2000 PLL rate
     static constexpr size_t MAX_TX_CHANNELS = 3;
     static constexpr size_t NUM_RX_CHANNELS = 1;
 
@@ -120,6 +122,7 @@ private:
         std::atomic<uint32_t> ncoStep { 0 };
         std::atomic<bool> invertQ { false };
         std::atomic<uint32_t> nyquistZone { 1 };
+        std::atomic<double> sincLossDb { 0.0 };
         uint32_t ncoPhase { 0 };
         uint64_t interpPosQ32 { 0 };
         int32_t prevI { 0 };

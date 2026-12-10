@@ -123,6 +123,7 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
         }
         info["nyquist_zone"] = std::to_string(_chan[channel].nyquistZone.load());
         info["spectral_inversion_compensated"] = _chan[channel].invertQ.load() ? "true" : "false";
+        info["sinc_rolloff_db"] = std::to_string(_chan[channel].sincLossDb.load());
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
         info["dummy_rx"] = "true";
     }
@@ -276,26 +277,34 @@ void SoapyFL2K::updateChannelNco(size_t ch)
         _chan[ch].ncoStep.store(0);
         _chan[ch].invertQ.store(false);
         _chan[ch].nyquistZone.store(1);
+        _chan[ch].sincLossDb.store(0.0);
         return;
     }
 
+    // Unified integer zone math to avoid floating-point boundary mismatches at >1 GHz
     const double halfFs = 0.5 * fs;
-    const uint32_t zone = static_cast<uint32_t>(std::floor(fc / halfFs)) + 1u;
-    const bool evenZone = ((zone % 2u) == 0u);
+    const uint64_t halfZoneIdx = static_cast<uint64_t>(std::floor(fc / halfFs));
+    const uint32_t zone = static_cast<uint32_t>(halfZoneIdx + 1ULL);
+    const bool evenZone = ((zone & 1u) == 0u);
 
-    const double rem = std::fmod(fc, fs);
-    const double basebandAlias = evenZone ? (fs - rem) : rem;
+    const uint64_t fullCycles = static_cast<uint64_t>(std::floor(fc / fs));
+    const double rem = std::max(0.0, fc - (static_cast<double>(fullCycles) * fs));
+    double basebandAlias = evenZone ? (fs - rem) : rem;
+    basebandAlias = std::max(0.0, std::min(halfFs, basebandAlias));
 
-    const uint32_t step = static_cast<uint32_t>((basebandAlias / fs) * 4294967296.0);
+    const uint32_t step = static_cast<uint32_t>(std::lround((basebandAlias / fs) * 4294967296.0));
     _chan[ch].ncoStep.store(step);
     _chan[ch].invertQ.store(_autoNyquistConjugate && evenZone);
     _chan[ch].nyquistZone.store(zone);
 
+    const double x = M_PI * fc / fs;
+    const double sincVal = (x > 1e-9) ? std::abs(std::sin(x) / x) : 1.0;
+    const double sincLossDb = (sincVal > 1e-6) ? (20.0 * std::log10(sincVal)) : -120.0;
+    _chan[ch].sincLossDb.store(sincLossDb);
+
+    const int pin = (_numTxChannels == 1 && ch == 0) ? _selectedPin.load() : static_cast<int>(ch);
+
     if (zone > 1) {
-        const double x = M_PI * fc / fs;
-        const double sincVal = std::abs(std::sin(x) / x);
-        const double sincLossDb = (sincVal > 1e-6) ? (20.0 * std::log10(sincVal)) : -100.0;
-        const int pin = (_numTxChannels == 1 && ch == 0) ? _selectedPin.load() : static_cast<int>(ch);
         SoapySDR::logf(
             SOAPY_SDR_INFO,
             "Channel %s: RF=%.3f MHz -> Nyquist zone %u (NCO=%.3f MHz, invQ=%s, sinc=%.1f dB, ppm=%.1f)",
@@ -306,6 +315,34 @@ void SoapyFL2K::updateChannelNco(size_t ch)
             evenZone ? "YES" : "NO",
             sincLossDb,
             _core->getPpm());
+
+        // Warn when tuning near a DAC sinc null (k * fs) or Nyquist fold edge (k * fs/2)
+        const double guardHz = 2500000.0;
+        if (basebandAlias < guardHz || (halfFs - basebandAlias) < guardHz) {
+            // Find an optimal DAC rate in [125, 165] MS/s that places fc near a zone center ((2k+1)*0.25*fs_opt)
+            double bestFs = 150000000.0;
+            double bestDist = 1e18;
+            for (uint32_t oddQuarter = 1; oddQuarter < 80; oddQuarter += 2) {
+                const double candFs = (4.0 * fc) / static_cast<double>(oddQuarter);
+                if (candFs >= 125000000.0 && candFs <= 165000000.0) {
+                    const double dist = std::abs(candFs - 150000000.0);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestFs = candFs;
+                    }
+                }
+            }
+            SoapySDR::logf(
+                SOAPY_SDR_WARNING,
+                "Channel %s: RF=%.3f MHz lies close to a Nyquist boundary/null at DAC=%.2f MS/s (NCO=%.2f MHz). "
+                "Consider setting dac_rate=%.0f (%.2f MS/s) to center the alias lobe and maximize RF power.",
+                kVgaChannelNames[pin],
+                fc / 1e6,
+                fs / 1e6,
+                basebandAlias / 1e6,
+                std::round(bestFs),
+                bestFs / 1e6);
+        }
     }
 }
 
@@ -366,7 +403,7 @@ SoapySDR::RangeList SoapyFL2K::getFrequencyRange(const int direction, const size
         return { SoapySDR::Range(-2000.0, 2000.0) };
     }
     if ((direction == SOAPY_SDR_TX && channel < _numTxChannels) || (direction == SOAPY_SDR_RX && channel == 0)) {
-        return { SoapySDR::Range(0.0, 480000000.0) };
+        return { SoapySDR::Range(0.0, MAX_RF_FREQ_HZ) };
     }
     return { };
 }
@@ -374,14 +411,13 @@ SoapySDR::RangeList SoapyFL2K::getFrequencyRange(const int direction, const size
 void SoapyFL2K::setSampleRate(const int direction, const size_t, const double rate)
 {
     if (direction == SOAPY_SDR_RX) {
-        _rxSampleRate.store(std::max(250000.0, std::min(165000000.0, rate)));
+        _rxSampleRate.store(std::max(250000.0, std::min(MAX_DAC_RATE_HZ, rate)));
         return;
     }
 
-    const double clampedHost = std::max(250000.0, std::min(165000000.0, rate));
+    const double clampedHost = std::max(250000.0, std::min(MAX_DAC_RATE_HZ, rate));
     _hostSampleRate.store(clampedHost);
 
-    // Below 7.7 MS/s, upsample linearly in SIMD to the high-speed FL2000 DAC rate
     const uint32_t hwTarget = (clampedHost < 7700000.0)
         ? static_cast<uint32_t>(_dacTargetRate.load())
         : static_cast<uint32_t>(clampedHost);
@@ -398,17 +434,14 @@ double SoapyFL2K::getSampleRate(const int direction, const size_t) const
     return (direction == SOAPY_SDR_TX) ? _hostSampleRate.load() : _rxSampleRate.load();
 }
 
-SoapySDR::RangeList SoapyFL2K::getSampleRateRange(const int direction, const size_t) const
+SoapySDR::RangeList SoapyFL2K::getSampleRateRange(const int, const size_t) const
 {
-    if (direction == SOAPY_SDR_TX) {
-        return { SoapySDR::Range(250000.0, 165000000.0) };
-    }
-    return { SoapySDR::Range(250000.0, 165000000.0) };
+    return { SoapySDR::Range(250000.0, MAX_DAC_RATE_HZ) };
 }
 
 void SoapyFL2K::setBandwidth(const int direction, const size_t channel, const double bw)
 {
-    const double clamped = std::max(100000.0, std::min(165000000.0, bw));
+    const double clamped = std::max(100000.0, std::min(MAX_DAC_RATE_HZ, bw));
     if (direction == SOAPY_SDR_TX && channel < MAX_TX_CHANNELS) {
         _chan[channel].bandwidth.store(clamped);
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
@@ -429,5 +462,5 @@ double SoapyFL2K::getBandwidth(const int direction, const size_t channel) const
 
 SoapySDR::RangeList SoapyFL2K::getBandwidthRange(const int, const size_t) const
 {
-    return { SoapySDR::Range(100000.0, 165000000.0) };
+    return { SoapySDR::Range(100000.0, MAX_DAC_RATE_HZ) };
 }
