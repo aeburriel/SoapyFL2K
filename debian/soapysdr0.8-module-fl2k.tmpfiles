@@ -1,0 +1,2 @@
+# Unlock usbfs zero-copy DMA memory for high-speed USB 3.0 libosmo-fl2k transfers
+w /sys/module/usbcore/parameters/usbfs_memory_mb - - - - 0

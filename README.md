@@ -1,2 +1,242 @@
 # SoapyFL2K
-SoapySDR transmitter plugin for Fresco Logic FL2000 USB 3.0 VGA adapters powered by osmo-fl2k (VLF–VHF, 3-channel RGB, SIMD-accelerated)
+
+**SoapyFL2K** is a [SoapySDR](https://github.com/pothosware/SoapySDR) transmitter plugin for inexpensive USB 3.0 to VGA adapters based on the **Fresco Logic FL2000** chipset, powered by [Osmocom `osmo-fl2k`](https://osmocom.org/projects/osmo-fl2k/wiki).
+
+By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, **Blue**) continuously without HSYNC/VSYNC blanking intervals, SoapyFL2K turns a standard USB 3.0 VGA dongle into a wide-band, multi-channel Software-Defined Radio transmitter covering **VLF to VHF (DC up to ~480 MHz)** across multiple Nyquist zones, ready for **SDRangel**, **GNU Radio**, **Pothos**, and **Python/C++** applications.
+
+---
+
+## Key Features
+
+- **3 Independent Transmitters on a Single Dongle (`Fl2kSharedCore`):**
+  - **Asynchronous Virtual Devices (default, SDRangel-ready):** Enumerates each physical FL2000 adapter as three independent SoapySDR TX devices (`[VGA_R (Red)]`, `[VGA_G (Green)]`, `[VGA_B (Blue)]`) backed by a reference-counted shared USB DMA engine. You can open three independent TX tabs (`T1`, `T2`, `T3`) in **SDRangel** and start/stop or retune each channel asynchronously without interrupting the other two.
+  - **Synchronous 3-Channel Mode (`channels=3`):** Exposes all 3 DACs in a single 3-channel SoapySDR stream for phase-coherent multi-channel transmission in Python or GNU Radio.
+- **`osmo-fl2k`-Compatible VGA Pinout:**
+  - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`).
+  - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired as baseband **`I -> Green`** and **`Q -> Blue`** in `dual_iq` mode (`freq = 0` or `vga_mode=dual_iq`), leaving Red untouched.
+- **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
+- **Built-in Continuous Linear Upsampler:** Accepts lightweight host baseband sample rates (e.g., `250 kS/s` – `5 MS/s`) and linearly interpolates in real time to `100–165 MS/s` at the physical DAC clock (`dac_rate`), suppressing zero-order-hold alias images with a `sinc^2` roll-off in both Direct-RF and `dual_iq` modes.
+- **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` to `165 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
+- **VLF to VHF Multi-Nyquist Zone Support:** Automatically folds RF frequencies above `dac_rate / 2` and conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) so asymmetric modulations (SSB, WFM Stereo/RDS, QAM) are never spectrally inverted.
+- **PPM Clock Correction:** Full `setFrequencyCorrection()` / `CORR` support compensating both RF NCO carrier frequency and baseband resampler ratio for FL2000 crystal/PLL inaccuracies.
+
+---
+
+## Hardware & RF Filtering Notice
+
+The FL2000 is an unfiltered 8-bit video DAC with a native **75 Ohm** output impedance.
+
+| VGA Pin | Signal | Impedance | Default Role in SoapyFL2K |
+|---|---|---|---|
+| **Pin 1** (Pin 6 GND) | **Red** | 75 Ohm | Classic Direct-RF output (compatible with `fl2k_fm` / `fl2k_file`) / Virtual Ch 0 |
+| **Pin 2** (Pin 7 GND) | **Green** | 75 Ohm | Independent RF Virtual Ch 1 / Baseband **I** output (`dual_iq` mode) |
+| **Pin 3** (Pin 8 GND) | **Blue** | 75 Ohm | Independent RF Virtual Ch 2 / Baseband **Q** output (`dual_iq` mode) |
+
+> **Warning:** Because there is no internal reconstruction filter, the DAC simultaneously emits the fundamental signal and Nyquist alias images at `k * dac_rate +/- f_RF`. **Always** use an appropriate analog low-pass filter (for VLF/HF) or band-pass filter (for VHF) and proper attenuation/shielding before connecting an antenna or power amplifier. Comply with all local radio spectrum regulations.
+
+| Band | Frequency Range | Recommended `dac_rate` | Nyquist Zone | Approx. `sinc` Loss | Required External Filter |
+|---|---|---|---|---|---|
+| **VLF / LF / MF** | 3 kHz – 3 MHz | 20 – 80 MS/s | 1st (fundamental) | < 0.1 dB | Low-pass filter |
+| **HF / 6m** | 3 MHz – 60 MHz | 130 – 150 MS/s | 1st (fundamental) | 0.1 – 2.2 dB | Band-specific low-pass filter |
+| **FM / Airband / 2m** | 88 MHz – 146 MHz | 150 – 160 MS/s | 2nd (auto Q-inverted) | 4.5 – 11 dB | Band-pass filter (rejects `dac_rate - f_RF`) |
+| **High VHF / DAB** | 174 MHz – 240 MHz | 140 – 160 MS/s | 3rd | 11 – 16 dB | High-Q band-pass filter |
+
+---
+
+## Requirements & Prerequisites (Debian 13 "Trixie" / Ubuntu)
+
+1. **USB 3.0 SuperSpeed port (`5000M`):**
+   The FL2000 disables its high-speed bulk streaming endpoint when enumerated on USB 2.0 (`480M`). Verify with `lsusb -t` that the device negotiates `5000M`.
+
+2. **`libosmo-fl2k0` (`>= 0.2.1`) Debian packages (Linux >= 5.5 USB endpoint fix):**
+   Older `0.1.1` packages predate the Linux 5.5 USB alternate-setting fix (`commit 197f421`) and fail with `submiturb failed, errno=2`. Build and install the updated `osmo-fl2k` (`>= 0.2.1`) native `.deb` packages first:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake pkgconf git dpkg-dev debhelper devscripts \
+    libusb-1.0-0-dev libsoapysdr-dev soapysdr-tools python3-soapysdr
+
+git clone https://gitea.osmocom.org/sdr/osmo-fl2k.git /tmp/osmo-fl2k
+cd /tmp/osmo-fl2k
+
+# Ensure the Debian changelog reflects >= 0.2.1 if building from upstream git master
+dch -v 0.2.1-1 --distribution trixie "Update upstream snapshot with Linux >= 5.5 USB endpoint fix."
+
+dpkg-buildpackage -us -uc -b
+sudo apt install ../libosmo-fl2k0_0.2.1*.deb ../libosmo-fl2k-dev_0.2.1*.deb ../osmo-fl2k_0.2.1*.deb
+sudo udevadm control -R && sudo udevadm trigger
+```
+
+3. **Zero-copy `usbfs` DMA memory limit:**
+   High-speed USB 3.0 zero-copy transfers require more than the default 16 MB kernel limit. Installing the `soapysdr0.8-module-fl2k` `.deb` package configures this automatically via `tmpfiles.d`; to apply it manually in the current session:
+
+```bash
+echo 0 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
+```
+
+---
+
+## Building and Installing SoapyFL2K
+
+### Option A: Native Debian Package (`.deb`) for Debian 13 (Trixie)
+
+```bash
+chmod +x debian/rules
+dpkg-buildpackage -us -uc -b
+sudo apt install ../soapysdr0.8-module-fl2k_*.deb ../soapysdr-module-fl2k_*.deb
+```
+
+### Option B: Standard CMake Build
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build -j"$(nproc)"
+sudo cmake --install build
+sudo ldconfig
+```
+
+Verify detection of the three virtual RGB channels with:
+
+```bash
+SoapySDRUtil --find="driver=fl2k"
+SoapySDRUtil --probe="driver=fl2k,vchan=0"
+```
+
+---
+
+## Usage Guide
+
+### 1. SDRangel (1, 2, or 3 Independent Simultaneous Channels)
+
+Start SDRangel with SoapySDR support enabled:
+
+```bash
+sdrangel --soapy
+```
+
+1. Open **Device Sets -> Add Tx device set** to create `T1` (and optionally `T2` and `T3` for simultaneous multi-band transmission).
+2. Select any of the three independent virtual transmitters:
+   - `SoapySDR ... FL2000 #0 [VGA_R (Red)]`
+   - `SoapySDR ... FL2000 #0 [VGA_G (Green)]`
+   - `SoapySDR ... FL2000 #0 [VGA_B (Blue)]`
+3. Set **SR** (baseband sample rate) on each tab to **`1000000` – `3000000`** (`1–3 MS/s`). Each tab can run at a different baseband rate and modulation (e.g., AM on Red, SSB on Green, WFM on Blue).
+4. Set **`dac_rate`** in the device stream arguments to a common physical DAC clock, such as **`130000000` – `150000000`** (`130–150 MS/s`).
+5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**.
+6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
+
+### 2. Multi-Channel Python Example (Synchronous 3-Channel VLF + HF + VHF)
+
+Pass `channels=3` in the device arguments to drive Red, Green, and Blue synchronously from a single multi-channel SoapySDR stream:
+
+```python
+import numpy as np
+import SoapySDR
+from SoapySDR import SOAPY_SDR_TX, SOAPY_SDR_CF32
+
+sdr = SoapySDR.Device({"driver": "fl2k", "channels": "3"})
+sdr.setSampleRate(SOAPY_SDR_TX, 0, 2e6)          # 2 MS/s host rate -> upsampled to 150 MS/s DAC
+sdr.setFrequencyCorrection(SOAPY_SDR_TX, 0, 0.0) # Optional clock calibration in PPM
+
+# Ch 0 (Red): 45 kHz VLF | Ch 1 (Green): 14.074 MHz HF | Ch 2 (Blue): 144.800 MHz VHF (2nd Nyquist zone)
+for ch, freq in enumerate([45e3, 14.074e6, 144.800e6]):
+    sdr.setFrequency(SOAPY_SDR_TX, ch, freq)
+    sdr.setGain(SOAPY_SDR_TX, ch, "DIGITAL", 45.0)
+
+tx = sdr.setupStream(SOAPY_SDR_TX, SOAPY_SDR_CF32, [0, 1, 2], {"dac_rate": "150000000"})
+sdr.activateStream(tx)
+
+N = 16384
+t = np.arange(N, dtype=np.float32) / 2e6
+tone = np.exp(1j * 2 * np.pi * 1e3 * t).astype(np.complex64)  # +1 kHz USB tone on all 3 bands
+
+try:
+    while True:
+        sdr.writeStream(tx, [tone, tone, tone], N)
+except KeyboardInterrupt:
+    pass
+finally:
+    sdr.deactivateStream(tx)
+    sdr.closeStream(tx)
+```
+
+### 3. Direct High-Speed Real Waveform Mode (Arbitrary 3-Channel DAC)
+
+For direct arbitrary waveform generation at native DAC rates (`>= 7.7 MS/s`), open the stream with `SOAPY_SDR_S8` or `SOAPY_SDR_F32` and `setFrequency(SOAPY_SDR_TX, ch, 0.0)`:
+
+```python
+import numpy as np
+import SoapySDR
+from SoapySDR import SOAPY_SDR_TX, SOAPY_SDR_S8
+
+fs = 100e6
+sdr = SoapySDR.Device({"driver": "fl2k", "channels": "3"})
+sdr.setSampleRate(SOAPY_SDR_TX, 0, fs)
+
+for ch in range(3):
+    sdr.setFrequency(SOAPY_SDR_TX, ch, 0.0)  # 0 Hz = direct baseband to VGA pin
+    sdr.setGain(SOAPY_SDR_TX, ch, "DIGITAL", 48.0)
+
+tx = sdr.setupStream(SOAPY_SDR_TX, SOAPY_SDR_S8, [0, 1, 2])
+sdr.activateStream(tx)
+
+N = 100000
+t = np.arange(N, dtype=np.float64) / fs
+ch_r = (127 * np.sin(2 * np.pi * 100e3 * t)).astype(np.int8)  # 100 kHz on Red
+ch_g = (127 * np.sin(2 * np.pi * 500e3 * t)).astype(np.int8)  # 500 kHz on Green
+ch_b = (127 * np.sin(2 * np.pi * 1.0e6 * t)).astype(np.int8)  # 1.0 MHz on Blue
+
+try:
+    while True:
+        sdr.writeStream(tx, [ch_r, ch_g, ch_b], N)
+except KeyboardInterrupt:
+    pass
+finally:
+    sdr.deactivateStream(tx)
+    sdr.closeStream(tx)
+```
+
+### 4. Calibrating PPM Frequency Correction
+
+Run `fl2k_test -s 150e6` to measure your adapter's crystal + PLL error in PPM, or measure a transmitted unmodulated carrier at `f_target` with a calibrated receiver:
+
+```text
+PPM = ((f_measured - f_target) / f_target) * 1e6
+```
+
+Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the SoapySDR device arguments (`driver=fl2k,ppm=-32.5`), or call `sdr.setFrequencyCorrection(SOAPY_SDR_TX, 0, ppm_value)` at runtime.
+
+---
+
+## Device & Stream Arguments Reference
+
+| Argument | Scope | Default | Description |
+|---|---|---|---|
+| `driver` | Device | `fl2k` | Selects the SoapyFL2K driver |
+| `index` | Device | `0` | FL2000 USB hardware device index (`0`, `1`, ...) |
+| `vchan` | Device | `0` | Virtual single-channel pin (`0` = Red, `1` = Green, `2` = Blue) |
+| `channels` | Device | `1` | Exposed TX channels per device (`1` for independent virtual devices, `3` for synchronous R/G/B) |
+| `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
+| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz when host `SR < 7.7 MS/s` |
+| `vga_mode` | Stream | `auto` | `auto` (pin/channel routed, or `I -> Green`, `Q -> Blue` when `freq=0` on Red) or `dual_iq` (`I -> Green`, `Q -> Blue`, leaving `Red` reserved for classic RF) |
+| `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
+
+---
+
+## Author & Credits
+
+- **Author:** Antonio Eugenio Burriel `<aeburriel@gmail.com>`
+- **Credits & Acknowledgements:**
+  - **AI Disclosure**: Parts of this codebase were developed and debugged with the assistance of AI coding tools.
+  - [**Osmocom `osmo-fl2k`**](https://osmocom.org/projects/osmo-fl2k/wiki) by Steve Markgraf (`steve-m`) and the Osmocom SDR team, who discovered and implemented continuous SDR DAC streaming on the Fresco Logic FL2000 hardware.
+  - [**Pothosware `SoapySDR`**](https://github.com/pothosware/SoapySDR) by Josh Blum and contributors for the vendor-neutral SDR abstraction framework.
+  - [**SDRangel**](https://github.com/f4exb/sdrangel) by Edouard Griffiths (`F4EXB`) and contributors.
+
+---
+
+## License
+
+Copyright (C) 2026 Antonio Eugenio Burriel `<aeburriel@gmail.com>`
+
+This project is free software distributed under the terms of the **GNU General Public License v3.0 or (at your option) any later version** (`GPL-3.0-or-later`).
+
+It links against `libosmo-fl2k` (`GPL-2.0-or-later`, upgraded to GPLv3 compatibility under section 9 of GPLv2) and `SoapySDR` (`BSL-1.0`). See [LICENSE](LICENSE) for full details.

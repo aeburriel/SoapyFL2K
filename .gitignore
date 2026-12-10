@@ -66,3 +66,19 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Debian building files
+build/
+obj-*/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/tmp/
+debian/soapysdr0.8-module-fl2k/
+debian/soapysdr-module-fl2k/
+debian/*.debhelper.log
+debian/*.substvars
+*.deb
+*.buildinfo
+*.changes
+*.ddeb

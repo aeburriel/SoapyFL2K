@@ -1,0 +1,42 @@
+Source: soapyfl2k
+Section: hamradio
+Priority: optional
+Maintainer: Antonio Eugenio Burriel <aeburriel@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cmake (>= 3.16),
+ pkgconf,
+ libsoapysdr-dev (>= 0.8.1),
+ libosmo-fl2k-dev (>= 0.2.1)
+Standards-Version: 4.7.0
+Homepage: https://github.com/aeburriel/SoapyFL2K
+Rules-Requires-Root: no
+
+Package: soapysdr0.8-module-fl2k
+Architecture: any
+Multi-Arch: same
+Depends:
+ libosmo-fl2k0 (>= 0.2.1),
+ ${shlibs:Depends},
+ ${misc:Depends}
+Recommends:
+ osmo-fl2k (>= 0.2.1)
+Provides:
+ soapysdr0.8-module
+Description: Fresco Logic FL2000 TX device support for SoapySDR (ABI 0.8)
+ SoapyFL2K enables USB 3.0 to VGA adapters based on the Fresco Logic FL2000
+ triple 8-bit DAC to operate as software-defined radio transmitters from
+ VLF to VHF. It features SIMD-accelerated (AVX2/NEON) digital upconversion,
+ continuous linear upsampling, automatic even Nyquist zone spectral
+ inversion compensation, PPM frequency correction, and up to 3 independent
+ RF output channels (Red, Green, Blue).
+
+Package: soapysdr-module-fl2k
+Architecture: any
+Multi-Arch: same
+Depends:
+ soapysdr0.8-module-fl2k (= ${binary:Version}),
+ ${misc:Depends}
+Description: Fresco Logic FL2000 TX device support for SoapySDR (default ABI)
+ Metapackage depending on the default SoapySDR ABI version of the Fresco
+ Logic FL2000 transmitter plugin.
