@@ -111,15 +111,23 @@ public:
     SoapySDR::RangeList getBandwidthRange(const int direction, const size_t channel) const override;
 
 private:
+    enum class InterpMode : int {
+        Auto = 0,
+        Fast = 1,
+        Wideband2x = 2,
+        Wideband4x = 3
+    };
+
     void updateChannelNco(size_t channel);
     size_t mapLogicalToPin(size_t logicalCh) const noexcept;
     static uint32_t computeOptimalDacRate(double rfHz, double preferredHz) noexcept;
     void maybeApplyAutoDacRate(double rfHz);
+    uint32_t selectHalfBandStages(size_t ch, double hostFs, double dacFs) const noexcept;
 
     struct ChannelState {
         std::atomic<double> centerFreq { 0.0 };
         std::atomic<double> digitalGainDb { 42.0 };
-        std::atomic<double> bandwidth { 10000000.0 };
+        std::atomic<double> bandwidth { 0.0 };
         std::atomic<int32_t> gainScaleQ8 { 128 };
         std::atomic<uint32_t> ncoStep { 0 };
         std::atomic<bool> invertQ { false };
@@ -129,6 +137,11 @@ private:
         uint64_t interpPosQ32 { 0 };
         int32_t prevI { 0 };
         int32_t prevQ { 0 };
+        std::array<int32_t, 5> hb1HistI { { 0, 0, 0, 0, 0 } };
+        std::array<int32_t, 5> hb1HistQ { { 0, 0, 0, 0, 0 } };
+        std::array<int32_t, 5> hb2HistI { { 0, 0, 0, 0, 0 } };
+        std::array<int32_t, 5> hb2HistQ { { 0, 0, 0, 0, 0 } };
+        uint32_t activeHbStages { 0 };
     };
 
     uint32_t _devIndex = 0;
@@ -168,4 +181,8 @@ private:
 
     std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
     size_t _writeOffset = 0;
+
+    std::atomic<int> _interpMode { static_cast<int>(InterpMode::Auto) };
+    std::vector<int32_t> _hbScratchStage1;
+    std::vector<int32_t> _hbScratchStage2;
 };

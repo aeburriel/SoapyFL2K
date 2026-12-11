@@ -15,7 +15,7 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
   - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), or parallel 3-DAC drive (`VGA_RGB`).
   - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired as baseband **`I -> Green`** and **`Q -> Blue`** when `vga_mode=dual_iq` is selected, leaving Red free for simultaneous Direct-RF transmission.
 - **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
-- **Built-in Continuous Linear Upsampler:** Accepts lightweight host baseband sample rates (e.g., `250 kS/s` – `5 MS/s`) and linearly interpolates in real time to `100–185 MS/s` at the physical DAC clock (`dac_rate`), suppressing zero-order-hold alias images with a `sinc^2` roll-off in both Direct-RF and `dual_iq` modes.
+- **Hybrid Polyphase Half-Band (`x2` / `x4`) + Fast-Path AVX2 Linear DUC:** Accepts lightweight host baseband sample rates (`250 kS/s` – `7.7 MS/s`) and automatically engages a zero-allocation, stateful 11-tap polyphase Half-Band FIR cascade (`x1` / `x2` / `x4`, > 56 dB stopband rejection) based on the active `Bandwidth` and `SampleRate` (`interp_mode`), followed by a single-segment vectorized AVX2 linear resampler up to `185 MS/s` in both Direct-RF and `dual_iq` modes.
 - **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` up to `185 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
 - **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate`:** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and optionally tunes the FL2000 PLL (`128–165 MS/s`) via `auto_dac_rate` to keep carriers centered near `fs / 4` away from `sinc` nulls.
 
@@ -224,9 +224,11 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
 | `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR < 7.7 MS/s` |
 | `auto_dac_rate` | Stream (single-ch) | `false` | Automatically adjust PLL clock (`128–165 MS/s`) for RF `>= 55 MHz` when no peer pin is active to avoid `sinc` nulls and center alias lobes near `fs / 4` |
+| `interp_mode` | Stream | `auto` | Baseband DUC filter cascade for `SR < 7.7 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
 | `vga_mode` | Stream | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green`, `Q -> Blue`, leaving `Red` free) |
 | `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 
+> **Tip — Bandwidth-Driven Reconstruction Filtering (`interp_mode=auto`):** Setting an explicit baseband `Bandwidth` in SDRangel, GNU Radio, or via `setBandwidth()` dynamically controls the digital anti-imaging cascade when `SR < 7.7 MS/s`: narrowband signals (`BW <= 18%` of `SR`) run on the ultra-low-CPU **Linear Fast-Path AVX2** engine, medium-wide signals (`BW > 18%` of `SR` or `SR <= 650 kS/s`) engage **11-tap Half-Band `2x`**, and wideband signals (`BW > 35%` of `SR` or `SR <= 350 kS/s`) engage the **cascaded Half-Band `4x`** stage to flatten `sinc^2` passband droop and push close-in sampling images below `-56 dBc`.
 ---
 
 ## Author & Credits

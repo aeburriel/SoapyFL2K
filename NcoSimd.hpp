@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -482,14 +483,159 @@ inline uint32_t mixRealS8(
     return mixRealS8Scalar(inReal, outDac, count, phase, step, gainQ8);
 }
 
+// ---------------- HYBRID HALF-BAND (x2 / x4) + FAST-PATH AVX2 LINEAR RESAMPLER ----------------
+
+enum class ResamplerInputFmt : uint8_t {
+    CS8 = 0,
+    CF32 = 1,
+    PreScaledQ8 = 2 // Interleaved int32_t [I, Q] already scaled by gainQ8
+};
+
+// Stage 1: Host (CF32 or CS8) -> 2x oversampled interleaved int32_t Q8 [I, Q]
+// 11-tap polyphase Half-Band FIR (>56 dB stopband, <0.04 dB passband ripple, 3 mults/sample)
+inline void upsampleHalfBand2xFromHost(
+    const void* inBuf,
+    bool isCF32,
+    size_t inCount,
+    int32_t gainQ8,
+    std::array<int32_t, 5>& histI,
+    std::array<int32_t, 5>& histQ,
+    int32_t* outIQ2x) noexcept
+{
+    constexpr int32_t kH0 = 19438; // +0.5932007 * 32768
+    constexpr int32_t kH1 = -3650; // -0.1113892 * 32768
+    constexpr int32_t kH2 = 596; // +0.0181885 * 32768 (2*(kH0+kH1+kH2) == 32768)
+
+    const float* inF = static_cast<const float*>(inBuf);
+    const int8_t* in8 = static_cast<const int8_t*>(inBuf);
+    const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
+
+    int32_t dI0 = histI[0], dI1 = histI[1], dI2 = histI[2], dI3 = histI[3], dI4 = histI[4];
+    int32_t dQ0 = histQ[0], dQ1 = histQ[1], dQ2 = histQ[2], dQ3 = histQ[3], dQ4 = histQ[4];
+
+    for (size_t k = 0; k < inCount; ++k) {
+        int32_t xI, xQ;
+        if (isCF32) {
+            float fi = inF[2 * k];
+            float fq = inF[2 * k + 1];
+            if (!(fi == fi))
+                fi = 0.0f;
+            if (!(fq == fq))
+                fq = 0.0f;
+            fi = std::max(-1.0f, std::min(1.0f, fi));
+            fq = std::max(-1.0f, std::min(1.0f, fq));
+            xI = static_cast<int32_t>(fi * fScaleQ8);
+            xQ = static_cast<int32_t>(fq * fScaleQ8);
+        } else {
+            xI = static_cast<int32_t>(in8[2 * k]) * gainQ8;
+            xQ = static_cast<int32_t>(in8[2 * k + 1]) * gainQ8;
+        }
+
+        // Even phase: pure center-tap delay
+        outIQ2x[4 * k + 0] = dI2;
+        outIQ2x[4 * k + 1] = dQ2;
+
+        // Odd phase: symmetric 6-tap FIR folded into 3 integer multiplies
+        outIQ2x[4 * k + 2] = (kH0 * (dI3 + dI2) + kH1 * (dI4 + dI1) + kH2 * (xI + dI0) + 16384) >> 15;
+        outIQ2x[4 * k + 3] = (kH0 * (dQ3 + dQ2) + kH1 * (dQ4 + dQ1) + kH2 * (xQ + dQ0) + 16384) >> 15;
+
+        dI0 = dI1;
+        dI1 = dI2;
+        dI2 = dI3;
+        dI3 = dI4;
+        dI4 = xI;
+
+        dQ0 = dQ1;
+        dQ1 = dQ2;
+        dQ2 = dQ3;
+        dQ3 = dQ4;
+        dQ4 = xQ;
+    }
+
+    histI = { dI0, dI1, dI2, dI3, dI4 };
+    histQ = { dQ0, dQ1, dQ2, dQ3, dQ4 };
+}
+
+// Stage 2: PreScaledQ8 (2x) -> PreScaledQ8 (4x) interleaved int32_t Q8 [I, Q]
+inline void upsampleHalfBand2xFromQ8(
+    const int32_t* inIQ,
+    size_t inCount,
+    std::array<int32_t, 5>& histI,
+    std::array<int32_t, 5>& histQ,
+    int32_t* outIQ2x) noexcept
+{
+    constexpr int32_t kH0 = 19438;
+    constexpr int32_t kH1 = -3650;
+    constexpr int32_t kH2 = 596;
+
+    int32_t dI0 = histI[0], dI1 = histI[1], dI2 = histI[2], dI3 = histI[3], dI4 = histI[4];
+    int32_t dQ0 = histQ[0], dQ1 = histQ[1], dQ2 = histQ[2], dQ3 = histQ[3], dQ4 = histQ[4];
+
+    for (size_t k = 0; k < inCount; ++k) {
+        const int32_t xI = inIQ[2 * k + 0];
+        const int32_t xQ = inIQ[2 * k + 1];
+
+        outIQ2x[4 * k + 0] = dI2;
+        outIQ2x[4 * k + 1] = dQ2;
+        outIQ2x[4 * k + 2] = (kH0 * (dI3 + dI2) + kH1 * (dI4 + dI1) + kH2 * (xI + dI0) + 16384) >> 15;
+        outIQ2x[4 * k + 3] = (kH0 * (dQ3 + dQ2) + kH1 * (dQ4 + dQ1) + kH2 * (xQ + dQ0) + 16384) >> 15;
+
+        dI0 = dI1;
+        dI1 = dI2;
+        dI2 = dI3;
+        dI3 = dI4;
+        dI4 = xI;
+
+        dQ0 = dQ1;
+        dQ1 = dQ2;
+        dQ2 = dQ3;
+        dQ3 = dQ4;
+        dQ4 = xQ;
+    }
+
+    histI = { dI0, dI1, dI2, dI3, dI4 };
+    histQ = { dQ0, dQ1, dQ2, dQ3, dQ4 };
+}
+
+inline void loadResamplerSampleQ8(
+    const void* inBuf,
+    ResamplerInputFmt fmt,
+    size_t k,
+    int32_t gainQ8,
+    float fScaleQ8,
+    int32_t& oI,
+    int32_t& oQ) noexcept
+{
+    if (fmt == ResamplerInputFmt::PreScaledQ8) {
+        const int32_t* in32 = static_cast<const int32_t*>(inBuf);
+        oI = in32[2 * k];
+        oQ = in32[2 * k + 1];
+    } else if (fmt == ResamplerInputFmt::CF32) {
+        const float* inF = static_cast<const float*>(inBuf);
+        float fi = inF[2 * k];
+        float fq = inF[2 * k + 1];
+        if (!(fi == fi))
+            fi = 0.0f;
+        if (!(fq == fq))
+            fq = 0.0f;
+        fi = std::max(-1.0f, std::min(1.0f, fi));
+        fq = std::max(-1.0f, std::min(1.0f, fq));
+        oI = static_cast<int32_t>(fi * fScaleQ8);
+        oQ = static_cast<int32_t>(fq * fScaleQ8);
+    } else {
+        const int8_t* in8 = static_cast<const int8_t*>(inBuf);
+        oI = static_cast<int32_t>(in8[2 * k]) * gainQ8;
+        oQ = static_cast<int32_t>(in8[2 * k + 1]) * gainQ8;
+    }
+}
+
 // ---------------- CONTINUOUS LINEAR RESAMPLER + NCO ----------------
-// Interpolates seamlessly from host baseband rates (< 7.7 MS/s) to high FL2000
-// DAC clock rates (up to 185 MS/s), attenuating zero-order hold alias lobes
-// with a sinc^2 envelope.
+// Interpolates seamlessly from host or Half-Band (2x/4x) rates to high FL2000
+// DAC clock rates (up to 185 MS/s), attenuating alias lobes with sinc^2.
 
 inline size_t mixLinearInterpNcoScalar(
     const void* inBuf,
-    bool isCF32,
+    ResamplerInputFmt fmt,
     size_t inCount,
     int8_t* outDac,
     size_t outMax,
@@ -512,28 +658,8 @@ inline size_t mixLinearInterpNcoScalar(
         return 0;
     }
 
-    const float* inF = static_cast<const float*>(inBuf);
-    const int8_t* in8 = static_cast<const int8_t*>(inBuf);
     const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
     const int32_t qSign = invertQ ? 1 : -1;
-
-    auto loadSampleQ8 = [&](size_t k, int32_t& oI, int32_t& oQ) noexcept {
-        if (isCF32) {
-            float fi = inF[2 * k];
-            float fq = inF[2 * k + 1];
-            if (!(fi == fi))
-                fi = 0.0f;
-            if (!(fq == fq))
-                fq = 0.0f;
-            fi = std::max(-1.0f, std::min(1.0f, fi));
-            fq = std::max(-1.0f, std::min(1.0f, fq));
-            oI = static_cast<int32_t>(fi * fScaleQ8);
-            oQ = static_cast<int32_t>(fq * fScaleQ8);
-        } else {
-            oI = static_cast<int32_t>(in8[2 * k]) * gainQ8;
-            oQ = static_cast<int32_t>(in8[2 * k + 1]) * gainQ8;
-        }
-    };
 
     const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
     uint64_t pos = posQ32;
@@ -551,9 +677,9 @@ inline size_t mixLinearInterpNcoScalar(
                 i0 = prevI;
                 q0 = prevQ;
             } else {
-                loadSampleQ8(idx - 1, i0, q0);
+                loadResamplerSampleQ8(inBuf, fmt, idx - 1, gainQ8, fScaleQ8, i0, q0);
             }
-            loadSampleQ8(idx, i1, q1);
+            loadResamplerSampleQ8(inBuf, fmt, idx, gainQ8, fScaleQ8, i1, q1);
         }
 
         const int32_t fracQ15 = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
@@ -570,7 +696,7 @@ inline size_t mixLinearInterpNcoScalar(
     }
 
     if (pos >= endPosQ32) {
-        loadSampleQ8(inCount - 1, prevI, prevQ);
+        loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
         pos -= endPosQ32;
         inputDone = true;
     } else {
@@ -585,7 +711,7 @@ inline size_t mixLinearInterpNcoScalar(
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
 __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
     const void* inBuf,
-    bool isCF32,
+    ResamplerInputFmt fmt,
     size_t inCount,
     int8_t* outDac,
     size_t outMax,
@@ -608,28 +734,7 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
         return 0;
     }
 
-    const float* inF = static_cast<const float*>(inBuf);
-    const int8_t* in8 = static_cast<const int8_t*>(inBuf);
     const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
-
-    auto loadSampleQ8 = [&](size_t k, int32_t& oI, int32_t& oQ) noexcept {
-        if (isCF32) {
-            float fi = inF[2 * k];
-            float fq = inF[2 * k + 1];
-            if (!(fi == fi))
-                fi = 0.0f;
-            if (!(fq == fq))
-                fq = 0.0f;
-            fi = std::max(-1.0f, std::min(1.0f, fi));
-            fq = std::max(-1.0f, std::min(1.0f, fq));
-            oI = static_cast<int32_t>(fi * fScaleQ8);
-            oQ = static_cast<int32_t>(fq * fScaleQ8);
-        } else {
-            oI = static_cast<int32_t>(in8[2 * k]) * gainQ8;
-            oQ = static_cast<int32_t>(in8[2 * k + 1]) * gainQ8;
-        }
-    };
-
     const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
     uint64_t pos = posQ32;
     uint32_t phase = ncoPhase;
@@ -647,36 +752,86 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
         static_cast<int32_t>(phase + ncoStep * 6u),
         static_cast<int32_t>(phase + ncoStep * 7u));
 
+    const uint64_t s1 = stepQ32;
+    const uint64_t s2 = stepQ32 * 2ULL;
+    const uint64_t s3 = stepQ32 * 3ULL;
+    const uint64_t s4 = stepQ32 * 4ULL;
+    const uint64_t s5 = stepQ32 * 5ULL;
+    const uint64_t s6 = stepQ32 * 6ULL;
+    const uint64_t s7 = stepQ32 * 7ULL;
+    const uint64_t s8 = stepQ32 * 8ULL;
+
     size_t cachedIdx = ~static_cast<size_t>(0);
     int32_t i0 = prevI, q0 = prevQ, di = 0, dq = 0;
 
-    while (generated + 8 <= outMax && (pos + 7ULL * stepQ32) < endPosQ32) {
-        alignas(32) int32_t iArr[8];
-        alignas(32) int32_t qArr[8];
+    while (generated + 8 <= outMax && (pos + s7) < endPosQ32) {
+        __m256i sI, sQ;
+        const size_t idx0 = static_cast<size_t>(pos >> 32);
+        const size_t idx7 = static_cast<size_t>((pos + s7) >> 32);
 
-        for (int k = 0; k < 8; ++k) {
-            const size_t idx = static_cast<size_t>(pos >> 32);
-            if (idx != cachedIdx) {
-                cachedIdx = idx;
-                if (idx == 0) {
+        if (idx0 == idx7) {
+            // FAST PATH: all 8 DAC outputs share the exact same input segment (idx0 - 1, idx0)
+            if (idx0 != cachedIdx) {
+                cachedIdx = idx0;
+                if (idx0 == 0) {
                     i0 = prevI;
                     q0 = prevQ;
                 } else {
-                    loadSampleQ8(idx - 1, i0, q0);
+                    loadResamplerSampleQ8(inBuf, fmt, idx0 - 1, gainQ8, fScaleQ8, i0, q0);
                 }
                 int32_t i1, q1;
-                loadSampleQ8(idx, i1, q1);
+                loadResamplerSampleQ8(inBuf, fmt, idx0, gainQ8, fScaleQ8, i1, q1);
                 di = i1 - i0;
                 dq = q1 - q0;
             }
-            const int32_t fracQ15 = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
-            iArr[k] = (i0 + ((di * fracQ15) >> 15)) >> 8;
-            qArr[k] = (q0 + ((dq * fracQ15) >> 15)) >> 8;
-            pos += stepQ32;
-        }
 
-        __m256i sI = _mm256_load_si256(reinterpret_cast<const __m256i*>(iArr));
-        __m256i sQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(qArr));
+            const __m256i vFrac = _mm256_setr_epi32(
+                static_cast<int32_t>((pos >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s1) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s2) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s3) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s4) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s5) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s6) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s7) >> 17) & 0x7FFFu));
+
+            const __m256i vI0 = _mm256_set1_epi32(i0);
+            const __m256i vQ0 = _mm256_set1_epi32(q0);
+            const __m256i vDi = _mm256_set1_epi32(di);
+            const __m256i vDq = _mm256_set1_epi32(dq);
+
+            sI = _mm256_srai_epi32(_mm256_add_epi32(vI0, _mm256_srai_epi32(_mm256_mullo_epi32(vDi, vFrac), 15)), 8);
+            sQ = _mm256_srai_epi32(_mm256_add_epi32(vQ0, _mm256_srai_epi32(_mm256_mullo_epi32(vDq, vFrac), 15)), 8);
+            pos += s8;
+        } else {
+            // BOUNDARY PATH: crosses an input sample boundary within this 8-sample vector
+            alignas(32) int32_t iArr[8];
+            alignas(32) int32_t qArr[8];
+
+            for (int k = 0; k < 8; ++k) {
+                const size_t idx = static_cast<size_t>(pos >> 32);
+                if (idx != cachedIdx) {
+                    cachedIdx = idx;
+                    if (idx == 0) {
+                        i0 = prevI;
+                        q0 = prevQ;
+                    } else {
+                        loadResamplerSampleQ8(inBuf, fmt, idx - 1, gainQ8, fScaleQ8, i0, q0);
+                    }
+                    int32_t i1, q1;
+                    loadResamplerSampleQ8(inBuf, fmt, idx, gainQ8, fScaleQ8, i1, q1);
+                    di = i1 - i0;
+                    dq = q1 - q0;
+                }
+                const int32_t fracQ15 = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
+                iArr[k] = (i0 + ((di * fracQ15) >> 15)) >> 8;
+                qArr[k] = (q0 + ((dq * fracQ15) >> 15)) >> 8;
+                pos += stepQ32;
+            }
+
+            sI = _mm256_load_si256(reinterpret_cast<const __m256i*>(iArr));
+            sQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(qArr));
+        }
 
         __m256i vSin = evalSinQ15Avx2(pVec);
         __m256i vCos = evalSinQ15Avx2(_mm256_add_epi32(pVec, quarterPi));
@@ -697,10 +852,10 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
 
     if (generated < outMax && posQ32 < endPosQ32) {
         generated += mixLinearInterpNcoScalar(
-            inBuf, isCF32, inCount, outDac + generated, outMax - generated,
+            inBuf, fmt, inCount, outDac + generated, outMax - generated,
             posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
     } else if (posQ32 >= endPosQ32) {
-        loadSampleQ8(inCount - 1, prevI, prevQ);
+        loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
         posQ32 -= endPosQ32;
         inputDone = true;
     } else {
@@ -713,7 +868,7 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
 
 inline size_t mixLinearInterpNco(
     const void* inBuf,
-    bool isCF32,
+    ResamplerInputFmt fmt,
     size_t inCount,
     int8_t* outDac,
     size_t outMax,
@@ -730,12 +885,12 @@ inline size_t mixLinearInterpNco(
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
     if (cpuHasAvx2()) {
         return mixLinearInterpNcoAvx2(
-            inBuf, isCF32, inCount, outDac, outMax,
+            inBuf, fmt, inCount, outDac, outMax,
             posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
     }
 #endif
     return mixLinearInterpNcoScalar(
-        inBuf, isCF32, inCount, outDac, outMax,
+        inBuf, fmt, inCount, outDac, outMax,
         posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
 }
 
@@ -745,7 +900,7 @@ inline size_t mixLinearInterpNco(
 
 inline size_t mixLinearInterpDualIqScalar(
     const void* inBuf,
-    bool isCF32,
+    ResamplerInputFmt fmt,
     size_t inCount,
     int8_t* outG,
     int8_t* outB,
@@ -766,28 +921,7 @@ inline size_t mixLinearInterpDualIqScalar(
         return 0;
     }
 
-    const float* inF = static_cast<const float*>(inBuf);
-    const int8_t* in8 = static_cast<const int8_t*>(inBuf);
     const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
-
-    auto loadSampleQ8 = [&](size_t k, int32_t& oI, int32_t& oQ) noexcept {
-        if (isCF32) {
-            float fi = inF[2 * k];
-            float fq = inF[2 * k + 1];
-            if (!(fi == fi))
-                fi = 0.0f;
-            if (!(fq == fq))
-                fq = 0.0f;
-            fi = std::max(-1.0f, std::min(1.0f, fi));
-            fq = std::max(-1.0f, std::min(1.0f, fq));
-            oI = static_cast<int32_t>(fi * fScaleQ8);
-            oQ = static_cast<int32_t>(fq * fScaleQ8);
-        } else {
-            oI = static_cast<int32_t>(in8[2 * k]) * gainQ8;
-            oQ = static_cast<int32_t>(in8[2 * k + 1]) * gainQ8;
-        }
-    };
-
     const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
     uint64_t pos = posQ32;
     size_t generated = 0;
@@ -803,9 +937,9 @@ inline size_t mixLinearInterpDualIqScalar(
                 i0 = prevI;
                 q0 = prevQ;
             } else {
-                loadSampleQ8(idx - 1, i0, q0);
+                loadResamplerSampleQ8(inBuf, fmt, idx - 1, gainQ8, fScaleQ8, i0, q0);
             }
-            loadSampleQ8(idx, i1, q1);
+            loadResamplerSampleQ8(inBuf, fmt, idx, gainQ8, fScaleQ8, i1, q1);
         }
 
         const int32_t fracQ15 = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
@@ -819,7 +953,7 @@ inline size_t mixLinearInterpDualIqScalar(
     }
 
     if (pos >= endPosQ32) {
-        loadSampleQ8(inCount - 1, prevI, prevQ);
+        loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
         pos -= endPosQ32;
         inputDone = true;
     } else {
@@ -833,7 +967,7 @@ inline size_t mixLinearInterpDualIqScalar(
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
 __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
     const void* inBuf,
-    bool isCF32,
+    ResamplerInputFmt fmt,
     size_t inCount,
     int8_t* outG,
     int8_t* outB,
@@ -854,75 +988,103 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
         return 0;
     }
 
-    const float* inF = static_cast<const float*>(inBuf);
-    const int8_t* in8 = static_cast<const int8_t*>(inBuf);
     const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
-
-    auto loadSampleQ8 = [&](size_t k, int32_t& oI, int32_t& oQ) noexcept {
-        if (isCF32) {
-            float fi = inF[2 * k];
-            float fq = inF[2 * k + 1];
-            if (!(fi == fi))
-                fi = 0.0f;
-            if (!(fq == fq))
-                fq = 0.0f;
-            fi = std::max(-1.0f, std::min(1.0f, fi));
-            fq = std::max(-1.0f, std::min(1.0f, fq));
-            oI = static_cast<int32_t>(fi * fScaleQ8);
-            oQ = static_cast<int32_t>(fq * fScaleQ8);
-        } else {
-            oI = static_cast<int32_t>(in8[2 * k]) * gainQ8;
-            oQ = static_cast<int32_t>(in8[2 * k + 1]) * gainQ8;
-        }
-    };
-
     const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
     uint64_t pos = posQ32;
     size_t generated = 0;
 
+    const uint64_t s1 = stepQ32;
+    const uint64_t s2 = stepQ32 * 2ULL;
+    const uint64_t s3 = stepQ32 * 3ULL;
+    const uint64_t s4 = stepQ32 * 4ULL;
+    const uint64_t s5 = stepQ32 * 5ULL;
+    const uint64_t s6 = stepQ32 * 6ULL;
+    const uint64_t s7 = stepQ32 * 7ULL;
+    const uint64_t s8 = stepQ32 * 8ULL;
+
     size_t cachedIdx = ~static_cast<size_t>(0);
     int32_t i0 = prevI, q0 = prevQ, di = 0, dq = 0;
 
-    while (generated + 8 <= outMax && (pos + 7ULL * stepQ32) < endPosQ32) {
-        alignas(32) int32_t baseI[8];
-        alignas(32) int32_t baseQ[8];
-        alignas(32) int32_t diffI[8];
-        alignas(32) int32_t diffQ[8];
-        alignas(32) int32_t frac[8];
+    while (generated + 8 <= outMax && (pos + s7) < endPosQ32) {
+        __m256i curI, curQ;
+        const size_t idx0 = static_cast<size_t>(pos >> 32);
+        const size_t idx7 = static_cast<size_t>((pos + s7) >> 32);
 
-        for (int k = 0; k < 8; ++k) {
-            const size_t idx = static_cast<size_t>(pos >> 32);
-            if (idx != cachedIdx) {
-                cachedIdx = idx;
-                if (idx == 0) {
+        if (idx0 == idx7) {
+            // FAST PATH: all 8 I/Q outputs interpolate across the exact same (idx0 - 1, idx0) pair
+            if (idx0 != cachedIdx) {
+                cachedIdx = idx0;
+                if (idx0 == 0) {
                     i0 = prevI;
                     q0 = prevQ;
                 } else {
-                    loadSampleQ8(idx - 1, i0, q0);
+                    loadResamplerSampleQ8(inBuf, fmt, idx0 - 1, gainQ8, fScaleQ8, i0, q0);
                 }
                 int32_t i1, q1;
-                loadSampleQ8(idx, i1, q1);
+                loadResamplerSampleQ8(inBuf, fmt, idx0, gainQ8, fScaleQ8, i1, q1);
                 di = i1 - i0;
                 dq = q1 - q0;
             }
-            baseI[k] = i0;
-            baseQ[k] = q0;
-            diffI[k] = di;
-            diffQ[k] = dq;
-            frac[k] = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
-            pos += stepQ32;
+
+            const __m256i vFrac = _mm256_setr_epi32(
+                static_cast<int32_t>((pos >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s1) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s2) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s3) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s4) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s5) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s6) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s7) >> 17) & 0x7FFFu));
+
+            const __m256i vI0 = _mm256_set1_epi32(i0);
+            const __m256i vQ0 = _mm256_set1_epi32(q0);
+            const __m256i vDi = _mm256_set1_epi32(di);
+            const __m256i vDq = _mm256_set1_epi32(dq);
+
+            curI = _mm256_srai_epi32(_mm256_add_epi32(vI0, _mm256_srai_epi32(_mm256_mullo_epi32(vDi, vFrac), 15)), 8);
+            curQ = _mm256_srai_epi32(_mm256_add_epi32(vQ0, _mm256_srai_epi32(_mm256_mullo_epi32(vDq, vFrac), 15)), 8);
+            pos += s8;
+        } else {
+            alignas(32) int32_t baseI[8];
+            alignas(32) int32_t baseQ[8];
+            alignas(32) int32_t diffI[8];
+            alignas(32) int32_t diffQ[8];
+            alignas(32) int32_t frac[8];
+
+            for (int k = 0; k < 8; ++k) {
+                const size_t idx = static_cast<size_t>(pos >> 32);
+                if (idx != cachedIdx) {
+                    cachedIdx = idx;
+                    if (idx == 0) {
+                        i0 = prevI;
+                        q0 = prevQ;
+                    } else {
+                        loadResamplerSampleQ8(inBuf, fmt, idx - 1, gainQ8, fScaleQ8, i0, q0);
+                    }
+                    int32_t i1, q1;
+                    loadResamplerSampleQ8(inBuf, fmt, idx, gainQ8, fScaleQ8, i1, q1);
+                    di = i1 - i0;
+                    dq = q1 - q0;
+                }
+                baseI[k] = i0;
+                baseQ[k] = q0;
+                diffI[k] = di;
+                diffQ[k] = dq;
+                frac[k] = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
+                pos += stepQ32;
+            }
+
+            const __m256i vFrac = _mm256_load_si256(reinterpret_cast<const __m256i*>(frac));
+            const __m256i vBaseI = _mm256_load_si256(reinterpret_cast<const __m256i*>(baseI));
+            const __m256i vBaseQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(baseQ));
+            const __m256i vDiffI = _mm256_load_si256(reinterpret_cast<const __m256i*>(diffI));
+            const __m256i vDiffQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(diffQ));
+
+            curI = _mm256_srai_epi32(
+                _mm256_add_epi32(vBaseI, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffI, vFrac), 15)), 8);
+            curQ = _mm256_srai_epi32(
+                _mm256_add_epi32(vBaseQ, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffQ, vFrac), 15)), 8);
         }
-
-        const __m256i vFrac = _mm256_load_si256(reinterpret_cast<const __m256i*>(frac));
-        const __m256i vBaseI = _mm256_load_si256(reinterpret_cast<const __m256i*>(baseI));
-        const __m256i vBaseQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(baseQ));
-        const __m256i vDiffI = _mm256_load_si256(reinterpret_cast<const __m256i*>(diffI));
-        const __m256i vDiffQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(diffQ));
-
-        const __m256i curI = _mm256_srai_epi32(
-            _mm256_add_epi32(vBaseI, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffI, vFrac), 15)), 8);
-        const __m256i curQ = _mm256_srai_epi32(
-            _mm256_add_epi32(vBaseQ, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffQ, vFrac), 15)), 8);
 
         pack8Int32ToInt8Avx2(curI, outG + generated);
         pack8Int32ToInt8Avx2(curQ, outB + generated);
@@ -933,10 +1095,10 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
 
     if (generated < outMax && posQ32 < endPosQ32) {
         generated += mixLinearInterpDualIqScalar(
-            inBuf, isCF32, inCount, outG + generated, outB + generated, outMax - generated,
+            inBuf, fmt, inCount, outG + generated, outB + generated, outMax - generated,
             posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
     } else if (posQ32 >= endPosQ32) {
-        loadSampleQ8(inCount - 1, prevI, prevQ);
+        loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
         posQ32 -= endPosQ32;
         inputDone = true;
     } else {
@@ -949,7 +1111,7 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
 
 inline size_t mixLinearInterpDualIq(
     const void* inBuf,
-    bool isCF32,
+    ResamplerInputFmt fmt,
     size_t inCount,
     int8_t* outG,
     int8_t* outB,
@@ -964,12 +1126,12 @@ inline size_t mixLinearInterpDualIq(
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
     if (cpuHasAvx2()) {
         return mixLinearInterpDualIqAvx2(
-            inBuf, isCF32, inCount, outG, outB, outMax,
+            inBuf, fmt, inCount, outG, outB, outMax,
             posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
     }
 #endif
     return mixLinearInterpDualIqScalar(
-        inBuf, isCF32, inCount, outG, outB, outMax,
+        inBuf, fmt, inCount, outG, outB, outMax,
         posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
 }
 

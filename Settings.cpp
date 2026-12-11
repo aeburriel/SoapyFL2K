@@ -125,6 +125,13 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
         info["spectral_inversion_compensated"] = _chan[channel].invertQ.load() ? "true" : "false";
         info["sinc_rolloff_db"] = std::to_string(_chan[channel].sincLossDb.load());
         info["auto_dac_rate"] = _autoDacRate.load() ? "true" : "false";
+        const uint32_t hbStages = selectHalfBandStages(
+            channel,
+            _hostSampleRate.load(),
+            _core->getEffectiveDacRate());
+        info["resampler"] = (hbStages == 2)
+            ? "halfband_4x+linear_avx2"
+            : ((hbStages == 1) ? "halfband_2x+linear_avx2" : "linear_avx2");
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
         info["dummy_rx"] = "true";
     }
@@ -509,7 +516,7 @@ SoapySDR::RangeList SoapyFL2K::getSampleRateRange(const int, const size_t) const
 
 void SoapyFL2K::setBandwidth(const int direction, const size_t channel, const double bw)
 {
-    const double clamped = std::max(100000.0, std::min(MAX_DAC_RATE_HZ, bw));
+    const double clamped = (bw <= 0.0) ? 0.0 : std::max(10000.0, std::min(MAX_DAC_RATE_HZ, bw));
     if (direction == SOAPY_SDR_TX && channel < MAX_TX_CHANNELS) {
         _chan[channel].bandwidth.store(clamped);
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
@@ -530,5 +537,55 @@ double SoapyFL2K::getBandwidth(const int direction, const size_t channel) const
 
 SoapySDR::RangeList SoapyFL2K::getBandwidthRange(const int, const size_t) const
 {
-    return { SoapySDR::Range(100000.0, MAX_DAC_RATE_HZ) };
+    return {
+        SoapySDR::Range(0.0, 0.0),
+        SoapySDR::Range(10000.0, MAX_DAC_RATE_HZ)
+    };
+}
+
+uint32_t SoapyFL2K::selectHalfBandStages(size_t ch, double hostFs, double dacFs) const noexcept
+{
+    if (ch >= MAX_TX_CHANNELS || hostFs >= 7700000.0 || hostFs <= 0.0 || dacFs <= hostFs)
+        return 0;
+
+    const auto mode = static_cast<InterpMode>(_interpMode.load(std::memory_order_relaxed));
+    uint32_t stages = 0;
+
+    if (mode == InterpMode::Fast) {
+        stages = 0;
+    } else if (mode == InterpMode::Wideband2x) {
+        stages = 1;
+    } else if (mode == InterpMode::Wideband4x) {
+        stages = 2;
+    } else {
+        // InterpMode::Auto
+        const double bw = _chan[ch].bandwidth.load(std::memory_order_relaxed);
+        const bool hasExplicitBw = (bw > 0.0 && bw < 0.95 * hostFs);
+
+        if (hasExplicitBw) {
+            const double occ = bw / hostFs;
+            if (occ > 0.35) {
+                stages = 2; // Wideband (>35% of SR): cascade HB 4x + Linear
+            } else if (occ > 0.18) {
+                stages = 1; // Medium-wide (>18% of SR): HB 2x + Linear
+            } else {
+                stages = 0; // Narrowband: Linear Fast-Path AVX2 already gives >65 dB image rejection
+            }
+        } else {
+            // Unset BW (GNU Radio 0 Hz or SDRangel full-Nyquist default): decide by host SR
+            if (hostFs <= 350000.0) {
+                stages = 2; // Very low SR (e.g. 250-350 kS/s WFM/MPX): 4x HB costs <0.03% CPU
+            } else if (hostFs <= 650000.0) {
+                stages = 1; // Low SR (e.g. 500 kS/s): 2x HB costs <0.05% CPU
+            } else {
+                stages = 0;
+            }
+        }
+    }
+
+    // Never oversample above the physical DAC clock
+    while (stages > 0 && (hostFs * static_cast<double>(1u << stages)) >= dacFs) {
+        --stages;
+    }
+    return stages;
 }

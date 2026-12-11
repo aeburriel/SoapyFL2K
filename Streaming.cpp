@@ -52,6 +52,21 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
         infos.push_back(autoDacArg);
     }
 
+    SoapySDR::ArgInfo interpArg;
+    interpArg.key = "interp_mode";
+    interpArg.value = "auto";
+    interpArg.name = "Resampler Filter Cascade";
+    interpArg.description = "Hybrid polyphase Half-Band (x2/x4) + AVX2 Linear DUC mode (auto adapts to Bandwidth / SampleRate)";
+    interpArg.type = SoapySDR::ArgInfo::STRING;
+    interpArg.options = { "auto", "fast", "wideband_2x", "wideband_4x" };
+    interpArg.optionNames = {
+        "Auto (Adapt x1/x2/x4 by Bandwidth & SR)",
+        "Fast (Linear Fast-Path AVX2 only)",
+        "Wideband 2x (Half-Band 2x + Linear AVX2)",
+        "Wideband 4x (Half-Band 4x Cascade + Linear AVX2)"
+    };
+    infos.push_back(interpArg);
+
     if (_numTxChannels == 1 && _basePin == 1) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
@@ -70,7 +85,6 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
     nyqArg.description = "Automatically conjugate Q in even Nyquist zones to preserve sideband orientation";
     nyqArg.type = SoapySDR::ArgInfo::BOOL;
     infos.push_back(nyqArg);
-
     return infos;
 }
 
@@ -128,6 +142,19 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         _dacTargetRate.store(std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, dr)));
     }
 
+    InterpMode imode = InterpMode::Auto;
+    if (args.count("interp_mode")) {
+        const std::string& m = args.at("interp_mode");
+        if (m == "fast") {
+            imode = InterpMode::Fast;
+        } else if (m == "wideband_2x" || m == "wideband") {
+            imode = InterpMode::Wideband2x;
+        } else if (m == "wideband_4x") {
+            imode = InterpMode::Wideband4x;
+        }
+    }
+    _interpMode.store(static_cast<int>(imode));
+
     if (_hostSampleRate.load() < 7700000.0) {
         if (_autoDacRate.load()) {
             maybeApplyAutoDacRate(_chan[0].centerFreq.load());
@@ -136,7 +163,16 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         }
     }
 
-    for (size_t ch = 0; ch < _numTxChannels; ++ch) {
+    for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {
+        _chan[ch].ncoPhase = 0;
+        _chan[ch].interpPosQ32 = 0;
+        _chan[ch].prevI = 0;
+        _chan[ch].prevQ = 0;
+        _chan[ch].hb1HistI.fill(0);
+        _chan[ch].hb1HistQ.fill(0);
+        _chan[ch].hb2HistI.fill(0);
+        _chan[ch].hb2HistQ.fill(0);
+        _chan[ch].activeHbStages = 0;
         updateChannelNco(ch);
     }
 
@@ -218,7 +254,16 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
         return SOAPY_SDR_STREAM_ERROR;
     }
 
-    for (size_t ch = 0; ch < _numTxChannels; ++ch) {
+    for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {
+        _chan[ch].ncoPhase = 0;
+        _chan[ch].interpPosQ32 = 0;
+        _chan[ch].prevI = 0;
+        _chan[ch].prevQ = 0;
+        _chan[ch].hb1HistI.fill(0);
+        _chan[ch].hb1HistQ.fill(0);
+        _chan[ch].hb2HistI.fill(0);
+        _chan[ch].hb2HistQ.fill(0);
+        _chan[ch].activeHbStages = 0;
         updateChannelNco(ch);
     }
 
@@ -353,10 +398,88 @@ int SoapyFL2K::writeStream(
         }
     };
 
-    // PATH A: Linear resampler for host rates < 7.7 MS/s
+    // PATH A: Hybrid Half-Band (x1 / x2 / x4) + Fast-Path AVX2 Linear resampler for host rates < 7.7 MS/s
     if (doUpsample) {
-        const uint64_t stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>((hostFs / dacFs) * 4294967296.0));
         const size_t leadCh = _activeChannels.empty() ? 0 : _activeChannels[0];
+
+        struct PreparedInput {
+            const void* ptr = nullptr;
+            size_t count = 0;
+            uint64_t stepQ32 = 1;
+            fl2k_dsp::ResamplerInputFmt fmt = fl2k_dsp::ResamplerInputFmt::CF32;
+        };
+        std::array<PreparedInput, MAX_TX_CHANNELS> prep;
+
+        // Check max stages needed across active channels to size reusable scratch buffers once
+        uint32_t maxStages = 0;
+        for (size_t bIdx = 0; bIdx < _activeChannels.size(); ++bIdx) {
+            if (buffs[bIdx] == nullptr)
+                continue;
+            const size_t ch = useDualIq ? 0 : _activeChannels[bIdx];
+            maxStages = std::max(maxStages, selectHalfBandStages(ch, hostFs, dacFs));
+        }
+
+        if (maxStages >= 1) {
+            const size_t need1 = _activeChannels.size() * (numElems * 4); // 2x samples * 2 (I,Q)
+            if (_hbScratchStage1.size() < need1)
+                _hbScratchStage1.resize(need1);
+        }
+        if (maxStages >= 2) {
+            const size_t need2 = _activeChannels.size() * (numElems * 8); // 4x samples * 2 (I,Q)
+            if (_hbScratchStage2.size() < need2)
+                _hbScratchStage2.resize(need2);
+        }
+
+        const size_t numInputs = useDualIq ? 1 : _activeChannels.size();
+        for (size_t bIdx = 0; bIdx < numInputs; ++bIdx) {
+            if (buffs[bIdx] == nullptr)
+                continue;
+
+            const size_t ch = useDualIq ? 0 : _activeChannels[bIdx];
+            const uint32_t stages = selectHalfBandStages(ch, hostFs, dacFs);
+
+            if (stages != _chan[ch].activeHbStages) {
+                // Smooth on-the-fly transition when BW or interp_mode changes mid-stream
+                _chan[ch].activeHbStages = stages;
+                _chan[ch].interpPosQ32 = 0;
+                _chan[ch].hb1HistI.fill(0);
+                _chan[ch].hb1HistQ.fill(0);
+                _chan[ch].hb2HistI.fill(0);
+                _chan[ch].hb2HistQ.fill(0);
+            }
+
+            const int32_t gainQ8 = _chan[ch].gainScaleQ8.load();
+            if (stages == 0) {
+                prep[ch].ptr = buffs[bIdx];
+                prep[ch].count = numElems;
+                prep[ch].stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>((hostFs / dacFs) * 4294967296.0));
+                prep[ch].fmt = isCF32 ? fl2k_dsp::ResamplerInputFmt::CF32 : fl2k_dsp::ResamplerInputFmt::CS8;
+            } else if (stages == 1) {
+                int32_t* s1 = _hbScratchStage1.data() + (bIdx * numElems * 4);
+                fl2k_dsp::upsampleHalfBand2xFromHost(
+                    buffs[bIdx], isCF32, numElems, gainQ8,
+                    _chan[ch].hb1HistI, _chan[ch].hb1HistQ, s1);
+
+                prep[ch].ptr = s1;
+                prep[ch].count = numElems * 2;
+                prep[ch].stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>(((2.0 * hostFs) / dacFs) * 4294967296.0));
+                prep[ch].fmt = fl2k_dsp::ResamplerInputFmt::PreScaledQ8;
+            } else {
+                int32_t* s1 = _hbScratchStage1.data() + (bIdx * numElems * 4);
+                int32_t* s2 = _hbScratchStage2.data() + (bIdx * numElems * 8);
+                fl2k_dsp::upsampleHalfBand2xFromHost(
+                    buffs[bIdx], isCF32, numElems, gainQ8,
+                    _chan[ch].hb1HistI, _chan[ch].hb1HistQ, s1);
+                fl2k_dsp::upsampleHalfBand2xFromQ8(
+                    s1, numElems * 2,
+                    _chan[ch].hb2HistI, _chan[ch].hb2HistQ, s2);
+
+                prep[ch].ptr = s2;
+                prep[ch].count = numElems * 4;
+                prep[ch].stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>(((4.0 * hostFs) / dacFs) * 4294967296.0));
+                prep[ch].fmt = fl2k_dsp::ResamplerInputFmt::PreScaledQ8;
+            }
+        }
 
         while (true) {
             int err = ensureSlots();
@@ -367,7 +490,7 @@ int SoapyFL2K::writeStream(
             size_t outGenerated = 0;
             bool inputDone = true;
 
-            if (useDualIq && buffs[0] != nullptr) {
+            if (useDualIq && prep[0].ptr != nullptr) {
                 int8_t* dstG = _core->pinBufferPtr(1, _curSlot[1]) + _writeOffset;
                 int8_t* dstB = _core->pinBufferPtr(2, _curSlot[2]) + _writeOffset;
                 const int32_t gainQ8 = _chan[0].gainScaleQ8.load();
@@ -377,17 +500,17 @@ int SoapyFL2K::writeStream(
                 int32_t pQ = _chan[0].prevQ;
 
                 outGenerated = fl2k_dsp::mixLinearInterpDualIq(
-                    buffs[0], isCF32, numElems, dstG, dstB, space,
-                    posQ32, stepQ32, pI, pQ, gainQ8, inputDone);
+                    prep[0].ptr, prep[0].fmt, prep[0].count, dstG, dstB, space,
+                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, inputDone);
 
                 _chan[0].interpPosQ32 = posQ32;
                 _chan[0].prevI = pI;
                 _chan[0].prevQ = pQ;
             } else {
                 for (size_t bIdx = 0; bIdx < _activeChannels.size(); ++bIdx) {
-                    if (buffs[bIdx] == nullptr)
-                        continue;
                     const size_t logicalCh = _activeChannels[bIdx];
+                    if (prep[logicalCh].ptr == nullptr)
+                        continue;
                     const size_t targetPin = frozenMapPin(logicalCh);
 
                     int8_t* dst = _core->pinBufferPtr(targetPin, _curSlot[targetPin]) + _writeOffset;
@@ -402,8 +525,9 @@ int SoapyFL2K::writeStream(
                     bool chDone = true;
 
                     const size_t gen = fl2k_dsp::mixLinearInterpNco(
-                        buffs[bIdx], isCF32, numElems, dst, space,
-                        posQ32, stepQ32, pI, pQ, phase, ncoStep, gainQ8, invQ, chDone);
+                        prep[logicalCh].ptr, prep[logicalCh].fmt, prep[logicalCh].count,
+                        dst, space, posQ32, prep[logicalCh].stepQ32,
+                        pI, pQ, phase, ncoStep, gainQ8, invQ, chDone);
 
                     _chan[logicalCh].interpPosQ32 = posQ32;
                     _chan[logicalCh].prevI = pI;
