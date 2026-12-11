@@ -535,9 +535,17 @@ inline void upsampleHalfBand2xFromHost(
         outIQ2x[4 * k + 0] = dI2;
         outIQ2x[4 * k + 1] = dQ2;
 
-        // Odd phase: symmetric 6-tap FIR folded into 3 integer multiplies
-        outIQ2x[4 * k + 2] = (kH0 * (dI3 + dI2) + kH1 * (dI4 + dI1) + kH2 * (xI + dI0) + 16384) >> 15;
-        outIQ2x[4 * k + 3] = (kH0 * (dQ3 + dQ2) + kH1 * (dQ4 + dQ1) + kH2 * (xQ + dQ0) + 16384) >> 15;
+        // Odd phase: symmetric 6-tap FIR folded into 3 multiplies with int64_t accumulator
+        const int64_t accI = static_cast<int64_t>(kH0) * (static_cast<int64_t>(dI3) + static_cast<int64_t>(dI2))
+            + static_cast<int64_t>(kH1) * (static_cast<int64_t>(dI4) + static_cast<int64_t>(dI1))
+            + static_cast<int64_t>(kH2) * (static_cast<int64_t>(xI) + static_cast<int64_t>(dI0))
+            + 16384LL;
+        const int64_t accQ = static_cast<int64_t>(kH0) * (static_cast<int64_t>(dQ3) + static_cast<int64_t>(dQ2))
+            + static_cast<int64_t>(kH1) * (static_cast<int64_t>(dQ4) + static_cast<int64_t>(dQ1))
+            + static_cast<int64_t>(kH2) * (static_cast<int64_t>(xQ) + static_cast<int64_t>(dQ0))
+            + 16384LL;
+        outIQ2x[4 * k + 2] = static_cast<int32_t>(accI >> 15);
+        outIQ2x[4 * k + 3] = static_cast<int32_t>(accQ >> 15);
 
         dI0 = dI1;
         dI1 = dI2;
@@ -577,8 +585,16 @@ inline void upsampleHalfBand2xFromQ8(
 
         outIQ2x[4 * k + 0] = dI2;
         outIQ2x[4 * k + 1] = dQ2;
-        outIQ2x[4 * k + 2] = (kH0 * (dI3 + dI2) + kH1 * (dI4 + dI1) + kH2 * (xI + dI0) + 16384) >> 15;
-        outIQ2x[4 * k + 3] = (kH0 * (dQ3 + dQ2) + kH1 * (dQ4 + dQ1) + kH2 * (xQ + dQ0) + 16384) >> 15;
+        const int64_t accI = static_cast<int64_t>(kH0) * (static_cast<int64_t>(dI3) + static_cast<int64_t>(dI2))
+            + static_cast<int64_t>(kH1) * (static_cast<int64_t>(dI4) + static_cast<int64_t>(dI1))
+            + static_cast<int64_t>(kH2) * (static_cast<int64_t>(xI) + static_cast<int64_t>(dI0))
+            + 16384LL;
+        const int64_t accQ = static_cast<int64_t>(kH0) * (static_cast<int64_t>(dQ3) + static_cast<int64_t>(dQ2))
+            + static_cast<int64_t>(kH1) * (static_cast<int64_t>(dQ4) + static_cast<int64_t>(dQ1))
+            + static_cast<int64_t>(kH2) * (static_cast<int64_t>(xQ) + static_cast<int64_t>(dQ0))
+            + 16384LL;
+        outIQ2x[4 * k + 2] = static_cast<int32_t>(accI >> 15);
+        outIQ2x[4 * k + 3] = static_cast<int32_t>(accQ >> 15);
 
         dI0 = dI1;
         dI1 = dI2;

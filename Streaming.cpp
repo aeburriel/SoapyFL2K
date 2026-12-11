@@ -336,6 +336,12 @@ int SoapyFL2K::writeStream(
     const long long,
     const long timeoutUs)
 {
+    static constexpr size_t MAX_WRITE_ELEMS = 1u << 22; // 4,194,304 samples max per call
+
+    if (buffs == nullptr || numElems == 0)
+        return 0;
+    if (numElems > MAX_WRITE_ELEMS)
+        return SOAPY_SDR_OVERFLOW;
     if (stream == reinterpret_cast<SoapySDR::Stream*>(&_rxStreamTag) || !_streamActive.load()) {
         return SOAPY_SDR_STREAM_ERROR;
     }

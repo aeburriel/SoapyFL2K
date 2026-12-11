@@ -376,9 +376,10 @@ private:
 
     static void callbackStatic(fl2k_data_info_t* data_info)
     {
+        if (data_info == nullptr || data_info->ctx == nullptr)
+            return;
         auto* self = static_cast<Fl2kSharedCore*>(data_info->ctx);
-        if (self != nullptr)
-            self->callback(data_info);
+        self->callback(data_info);
     }
 
     // Lock hierarchy: NEVER acquire _hwMutex inside callback() (libusb thread).
