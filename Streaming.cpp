@@ -406,6 +406,9 @@ int SoapyFL2K::writeStream(
 
     // PATH A: Hybrid Half-Band (x1 / x2 / x4) + Fast-Path AVX2 Linear resampler for host rates < 7.7 MS/s
     if (doUpsample) {
+        if (hostFs <= 0.0 || dacFs <= 0.0)
+            return static_cast<int>(numElems);
+
         const size_t leadCh = _activeChannels.empty() ? 0 : _activeChannels[0];
 
         struct PreparedInput {
@@ -494,7 +497,8 @@ int SoapyFL2K::writeStream(
 
             const size_t space = FL2K_BUF_LEN - _writeOffset;
             size_t outGenerated = 0;
-            bool inputDone = true;
+            bool allInputDone = true;
+            bool anyZeroOut = false;
 
             if (useDualIq && prep[0].ptr != nullptr) {
                 int8_t* dstG = _core->pinBufferPtr(1, _curSlot[1]) + _writeOffset;
@@ -504,14 +508,20 @@ int SoapyFL2K::writeStream(
                 uint64_t posQ32 = _chan[0].interpPosQ32;
                 int32_t pI = _chan[0].prevI;
                 int32_t pQ = _chan[0].prevQ;
+                bool iqDone = true;
 
                 outGenerated = fl2k_dsp::mixLinearInterpDualIq(
                     prep[0].ptr, prep[0].fmt, prep[0].count, dstG, dstB, space,
-                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, inputDone);
+                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, iqDone);
 
                 _chan[0].interpPosQ32 = posQ32;
                 _chan[0].prevI = pI;
                 _chan[0].prevQ = pQ;
+
+                if (!iqDone)
+                    allInputDone = false;
+                if (outGenerated == 0)
+                    anyZeroOut = true;
             } else {
                 for (size_t bIdx = 0; bIdx < _activeChannels.size(); ++bIdx) {
                     const size_t logicalCh = _activeChannels[bIdx];
@@ -540,9 +550,14 @@ int SoapyFL2K::writeStream(
                     _chan[logicalCh].prevQ = pQ;
                     _chan[logicalCh].ncoPhase = phase;
 
-                    if (logicalCh == leadCh) {
+                    if (logicalCh == leadCh || outGenerated == 0) {
                         outGenerated = gen;
-                        inputDone = chDone;
+                    }
+                    if (!chDone) {
+                        allInputDone = false;
+                    }
+                    if (gen == 0) {
+                        anyZeroOut = true;
                     }
 
                     if (_numTxChannels == 1 && frozenSelPin == 3 && gen > 0) {
@@ -555,7 +570,7 @@ int SoapyFL2K::writeStream(
             _writeOffset += outGenerated;
             commitSlotsIfFull();
 
-            if (inputDone || outGenerated == 0)
+            if (allInputDone || anyZeroOut)
                 break;
         }
 

@@ -43,6 +43,7 @@ public:
             if (auto existing = it->second.lock()) {
                 return existing;
             }
+            s_registry.erase(it);
         }
         auto created = std::shared_ptr<Fl2kSharedCore>(new Fl2kSharedCore(devIndex));
         s_registry[devIndex] = created;
