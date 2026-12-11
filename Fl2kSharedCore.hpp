@@ -230,11 +230,16 @@ public:
     // Acquire a writable FL2K_BUF_LEN buffer for a specific pin (0=R, 1=G, 2=B)
     int acquirePinBuffer(size_t pin, int& outSlot, long timeoutUs)
     {
+        outSlot = -1;
+        if (pin >= NUM_PINS)
+            return -1;
+
         auto& ring = _rings[pin];
         std::unique_lock<std::mutex> lock(ring.mtx);
+        const long safeTimeoutUs = std::max<long>(0, timeoutUs);
         const bool ok = ring.cond.wait_for(
             lock,
-            std::chrono::microseconds(timeoutUs),
+            std::chrono::microseconds(safeTimeoutUs),
             [&]() { return !ring.freeQueue.empty() || !ring.active || _deviceError.load(); });
 
         if (_deviceError.load())
@@ -244,35 +249,48 @@ public:
         if (!ok)
             return -3; // Timeout
 
-        outSlot = static_cast<int>(ring.freeQueue.front());
+        const size_t slotIdx = ring.freeQueue.front();
         ring.freeQueue.pop_front();
+        if (slotIdx >= RING_BLOCKS)
+            return -1;
+
+        outSlot = static_cast<int>(slotIdx);
         return 0;
     }
 
     int8_t* pinBufferPtr(size_t pin, int slot) noexcept
     {
+        if (pin >= NUM_PINS || slot < 0 || slot >= static_cast<int>(RING_BLOCKS))
+            return nullptr;
         return _rings[pin].blocks[static_cast<size_t>(slot)].data();
     }
 
     void commitPinBuffer(size_t pin, int slot)
     {
+        if (pin >= NUM_PINS || slot < 0 || slot >= static_cast<int>(RING_BLOCKS))
+            return;
+
         auto& ring = _rings[pin];
         std::lock_guard<std::mutex> lock(ring.mtx);
+        const size_t slotIdx = static_cast<size_t>(slot);
         if (ring.active && !_deviceError.load()) {
-            ring.readyQueue.push_back(static_cast<size_t>(slot));
+            ring.readyQueue.push_back(slotIdx);
             ring.primed = true;
         } else {
-            ring.freeQueue.push_back(static_cast<size_t>(slot));
+            ring.freeQueue.push_back(slotIdx);
+            ring.cond.notify_one();
         }
     }
 
     void returnUnusedPinBuffer(size_t pin, int slot)
     {
-        if (slot < 0)
+        if (pin >= NUM_PINS || slot < 0 || slot >= static_cast<int>(RING_BLOCKS))
             return;
+
         auto& ring = _rings[pin];
         std::lock_guard<std::mutex> lock(ring.mtx);
         ring.freeQueue.push_front(static_cast<size_t>(slot));
+        ring.cond.notify_one();
     }
 
     // Wait for and consume underflows across any subset of pins (bitmask 0x01..0x07).
@@ -351,6 +369,9 @@ private:
 
     void resetPinRing(size_t pin, bool activeState)
     {
+        if (pin >= NUM_PINS)
+            return;
+
         auto& ring = _rings[pin];
         std::lock_guard<std::mutex> lock(ring.mtx);
         ring.freeQueue.clear();
@@ -360,9 +381,13 @@ private:
                 ring.freeQueue.push_back(i);
             }
         }
+        if (!activeState) {
+            ring.inFlightSlot = -1;
+        }
         ring.active = activeState;
         ring.primed = false;
         ring.underflows.store(0, std::memory_order_relaxed);
+        ring.cond.notify_all();
     }
 
     static uint32_t chooseSafeUsbBuffers()
