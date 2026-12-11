@@ -30,7 +30,7 @@ extern "C" {
 class Fl2kSharedCore {
 public:
     static constexpr size_t NUM_PINS = 3; // 0 = Red, 1 = Green, 2 = Blue
-    static constexpr size_t RING_BLOCKS = 6; // Per-pin elastic DMA ring
+    static constexpr size_t RING_BLOCKS = 8; // Per-pin elastic DMA ring
 
     static std::shared_ptr<Fl2kSharedCore> acquire(uint32_t devIndex)
     {
@@ -52,6 +52,16 @@ public:
     ~Fl2kSharedCore()
     {
         std::lock_guard<std::mutex> lock(_hwMutex);
+        _activePinMask.store(0);
+
+        for (auto& ring : _rings) {
+            std::lock_guard<std::mutex> rLock(ring.mtx);
+            ring.active = false;
+            ring.readyQueue.clear();
+            ring.cond.notify_all();
+        }
+        _statusCond.notify_all();
+
         if (_txRunning.exchange(false) && _dev != nullptr) {
             fl2k_stop_tx(_dev);
         }
@@ -77,14 +87,26 @@ public:
 
     double getPpm() const noexcept { return _ppm.load(); }
 
-    void requestDacRate(uint32_t targetHz)
+    void requestDacRate(uint32_t targetHz, uint8_t callerPinMask = 0)
     {
         std::lock_guard<std::mutex> lock(_hwMutex);
         if (targetHz == _targetDacRate)
             return;
 
+        // Do not glitch an already running USB PLL if peer channels are actively transmitting!
+        const uint8_t active = _activePinMask.load();
+        const uint8_t peers = static_cast<uint8_t>(active & ~callerPinMask);
+        if (_txRunning.load() && peers != 0) {
+            SoapySDR::logf(
+                SOAPY_SDR_INFO,
+                "Keeping active shared FL2000 DAC clock at %.2f MS/s while peer channels (mask 0x%02x) are streaming.",
+                _actualDacRate.load() / 1e6,
+                peers);
+            return;
+        }
+
         _targetDacRate = targetHz;
-        if (_txRunning.load() && _dev != nullptr) {
+        if (_txRunning.load() && !_deviceError.load() && _dev != nullptr) {
             int r = fl2k_set_sample_rate(_dev, _targetDacRate);
             if (r < 0) {
                 SoapySDR::logf(SOAPY_SDR_WARNING, "fl2k_set_sample_rate(%u) returned %d", _targetDacRate, r);
@@ -99,7 +121,18 @@ public:
     // Activate one or more physical pins (bitmask: bit 0=R, bit 1=G, bit 2=B)
     int startPins(uint8_t pinMask)
     {
+        if (pinMask == 0)
+            return -1;
+
         std::lock_guard<std::mutex> hwLock(_hwMutex);
+
+        // If a previous USB transfer died asynchronously, tear down stale state before restarting
+        if (_deviceError.load() && _activePinMask.load() == 0) {
+            if (_txRunning.exchange(false) && _dev != nullptr) {
+                fl2k_stop_tx(_dev);
+            }
+            _needsReopen.store(true);
+        }
 
         const uint8_t currentMask = _activePinMask.load();
         if ((currentMask & pinMask) != 0) {
@@ -119,9 +152,11 @@ public:
 
         const uint8_t prevMask = _activePinMask.fetch_or(pinMask);
         if (prevMask == 0 && !_txRunning.load()) {
-            if (_needsReopen && _dev != nullptr) {
-                fl2k_close(_dev);
-                _dev = nullptr;
+            if (_needsReopen.load()) {
+                if (_dev != nullptr) {
+                    fl2k_close(_dev);
+                    _dev = nullptr;
+                }
                 if (fl2k_open(&_dev, _devIndex) < 0 || _dev == nullptr) {
                     _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
                     for (size_t p = 0; p < NUM_PINS; ++p) {
@@ -131,7 +166,7 @@ public:
                     SoapySDR::logf(SOAPY_SDR_ERROR, "Failed to reopen FL2000 #%u", _devIndex);
                     return -1;
                 }
-                _needsReopen = false;
+                _needsReopen.store(false);
             }
 
             _deviceError.store(false);
@@ -142,6 +177,7 @@ public:
             int r = fl2k_start_tx(_dev, &Fl2kSharedCore::callbackStatic, this, usbBufs);
             if (r < 0) {
                 _txRunning.store(false);
+                _needsReopen.store(true);
                 _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
                 for (size_t p = 0; p < NUM_PINS; ++p) {
                     if (pinMask & (1u << p))
@@ -162,6 +198,9 @@ public:
 
     void stopPins(uint8_t pinMask)
     {
+        if (pinMask == 0)
+            return;
+
         std::lock_guard<std::mutex> hwLock(_hwMutex);
 
         const uint8_t prev = _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
@@ -170,21 +209,19 @@ public:
         for (size_t p = 0; p < NUM_PINS; ++p) {
             if (pinMask & (1u << p)) {
                 auto& ring = _rings[p];
-                {
-                    std::lock_guard<std::mutex> rLock(ring.mtx);
-                    ring.active = false;
-                    ring.readyQueue.clear();
-                    ring.cond.notify_all();
-                }
-                ring.statusCond.notify_all();
+                std::lock_guard<std::mutex> rLock(ring.mtx);
+                ring.active = false;
+                ring.readyQueue.clear();
+                ring.cond.notify_all();
             }
         }
+        _statusCond.notify_all();
 
         // Only stop physical USB engine when ALL 3 channels are stopped
         if (remaining == 0 && _txRunning.exchange(false)) {
             if (_dev != nullptr) {
                 fl2k_stop_tx(_dev);
-                _needsReopen = true;
+                _needsReopen.store(true);
             }
         }
     }
@@ -199,10 +236,10 @@ public:
             std::chrono::microseconds(timeoutUs),
             [&]() { return !ring.freeQueue.empty() || !ring.active || _deviceError.load(); });
 
-        if (!ring.active || !_txRunning.load())
-            return -1;
         if (_deviceError.load())
             return -2;
+        if (!ring.active || !_txRunning.load())
+            return -1;
         if (!ok)
             return -3; // Timeout
 
@@ -220,7 +257,7 @@ public:
     {
         auto& ring = _rings[pin];
         std::lock_guard<std::mutex> lock(ring.mtx);
-        if (ring.active) {
+        if (ring.active && !_deviceError.load()) {
             ring.readyQueue.push_back(static_cast<size_t>(slot));
             ring.primed = true;
         } else {
@@ -237,17 +274,45 @@ public:
         ring.freeQueue.push_front(static_cast<size_t>(slot));
     }
 
-    uint32_t consumeUnderflows(size_t pin, long timeoutUs)
+    // Wait for and consume underflows across any subset of pins (bitmask 0x01..0x07).
+    // Populates outPinMask with the bitmask of pins that experienced underflow.
+    uint32_t consumeUnderflowsMask(uint8_t pinMask, long timeoutUs, uint8_t& outPinMask)
     {
-        auto& ring = _rings[pin];
-        std::unique_lock<std::mutex> lock(ring.statusMtx);
-        if (ring.underflows.load() == 0) {
-            ring.statusCond.wait_for(
+        outPinMask = 0;
+        if (pinMask == 0)
+            return 0;
+
+        auto hasPendingOrStopped = [&]() noexcept -> bool {
+            if (_deviceError.load() || !_txRunning.load())
+                return true;
+            if ((_activePinMask.load(std::memory_order_acquire) & pinMask) == 0)
+                return true;
+            for (size_t p = 0; p < NUM_PINS; ++p) {
+                if ((pinMask & (1u << p)) && _rings[p].underflows.load(std::memory_order_relaxed) > 0)
+                    return true;
+            }
+            return false;
+        };
+
+        if (!hasPendingOrStopped() && timeoutUs > 0) {
+            std::unique_lock<std::mutex> lock(_statusMtx);
+            _statusCond.wait_for(
                 lock,
                 std::chrono::microseconds(timeoutUs),
-                [&]() { return ring.underflows.load() > 0 || !ring.active; });
+                hasPendingOrStopped);
         }
-        return ring.underflows.exchange(0);
+
+        uint32_t total = 0;
+        for (size_t p = 0; p < NUM_PINS; ++p) {
+            if (pinMask & (1u << p)) {
+                const uint32_t cnt = _rings[p].underflows.exchange(0, std::memory_order_relaxed);
+                if (cnt > 0) {
+                    total += cnt;
+                    outPinMask |= static_cast<uint8_t>(1u << p);
+                }
+            }
+        }
+        return total;
     }
 
     bool hasDeviceError() const noexcept { return _deviceError.load(); }
@@ -264,9 +329,6 @@ private:
         int inFlightSlot = -1;
         bool active = false;
         bool primed = false;
-
-        std::mutex statusMtx;
-        std::condition_variable statusCond;
         std::atomic<uint32_t> underflows { 0 };
 
         PinRing()
@@ -299,7 +361,7 @@ private:
         }
         ring.active = activeState;
         ring.primed = false;
-        ring.underflows.store(0);
+        ring.underflows.store(0, std::memory_order_relaxed);
     }
 
     static uint32_t chooseSafeUsbBuffers()
@@ -319,6 +381,8 @@ private:
             self->callback(data_info);
     }
 
+    // Lock hierarchy: NEVER acquire _hwMutex inside callback() (libusb thread).
+    // Only acquire per-pin ring.mtx briefly, then signal _statusCond outside ring.mtx.
     void callback(fl2k_data_info_t* data_info)
     {
         _callbackCount.fetch_add(1, std::memory_order_relaxed);
@@ -326,13 +390,18 @@ private:
         if (data_info->device_error) {
             _deviceError.store(true);
             _txRunning.store(false);
-            for (auto& r : _rings)
+            _needsReopen.store(true);
+            for (auto& r : _rings) {
+                std::lock_guard<std::mutex> lock(r.mtx);
                 r.cond.notify_all();
+            }
+            _statusCond.notify_all();
             return;
         }
 
         data_info->sampletype_signed = 1;
         char* outPtrs[NUM_PINS] = { nullptr, nullptr, nullptr };
+        bool anyUnderflow = false;
 
         for (size_t p = 0; p < NUM_PINS; ++p) {
             auto& ring = _rings[p];
@@ -353,9 +422,13 @@ private:
                 outPtrs[p] = reinterpret_cast<char*>(_zeroBuf.data());
                 if (ring.active && ring.primed) {
                     ring.underflows.fetch_add(1, std::memory_order_relaxed);
-                    ring.statusCond.notify_one();
+                    anyUnderflow = true;
                 }
             }
+        }
+
+        if (anyUnderflow) {
+            _statusCond.notify_all();
         }
 
         data_info->r_buf = outPtrs[0];
@@ -366,9 +439,9 @@ private:
     uint32_t _devIndex = 0;
     std::mutex _hwMutex;
     fl2k_dev_t* _dev = nullptr;
-    bool _needsReopen = false;
     uint32_t _targetDacRate = 150000000;
 
+    std::atomic<bool> _needsReopen { false };
     std::atomic<double> _actualDacRate { 150000000.0 };
     std::atomic<double> _ppm { 0.0 };
     std::atomic<uint8_t> _activePinMask { 0 };
@@ -377,5 +450,7 @@ private:
     std::atomic<uint64_t> _callbackCount { 0 };
 
     std::array<PinRing, NUM_PINS> _rings;
+    std::mutex _statusMtx;
+    std::condition_variable _statusCond;
     std::vector<int8_t> _zeroBuf;
 };

@@ -156,7 +156,7 @@ private:
 
     bool _streamSetup = false;
     std::atomic<bool> _streamActive { false };
-    uint8_t _claimedPinMask = 0;
+    std::atomic<uint8_t> _claimedPinMask { 0 };
     bool _streamDualIq = false;
     int _streamSelectedPin = 0;
     std::string _streamFormat;

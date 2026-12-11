@@ -484,7 +484,7 @@ inline uint32_t mixRealS8(
 
 // ---------------- CONTINUOUS LINEAR RESAMPLER + NCO ----------------
 // Interpolates seamlessly from host baseband rates (< 7.7 MS/s) to high FL2000
-// DAC clock rates (up to 165 MS/s), attenuating zero-order hold alias lobes
+// DAC clock rates (up to 185 MS/s), attenuating zero-order hold alias lobes
 // with a sinc^2 envelope.
 
 inline size_t mixLinearInterpNcoScalar(
@@ -500,10 +500,17 @@ inline size_t mixLinearInterpNcoScalar(
     uint32_t& ncoPhase,
     uint32_t ncoStep,
     int32_t gainQ8,
-    bool invertQ) noexcept
+    bool invertQ,
+    bool& inputDone) noexcept
 {
-    if (inCount == 0 || outMax == 0)
+    if (inCount == 0) {
+        inputDone = true;
         return 0;
+    }
+    if (outMax == 0) {
+        inputDone = false;
+        return 0;
+    }
 
     const float* inF = static_cast<const float*>(inBuf);
     const int8_t* in8 = static_cast<const int8_t*>(inBuf);
@@ -565,6 +572,9 @@ inline size_t mixLinearInterpNcoScalar(
     if (pos >= endPosQ32) {
         loadSampleQ8(inCount - 1, prevI, prevQ);
         pos -= endPosQ32;
+        inputDone = true;
+    } else {
+        inputDone = false;
     }
 
     posQ32 = pos;
@@ -586,10 +596,17 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
     uint32_t& ncoPhase,
     uint32_t ncoStep,
     int32_t gainQ8,
-    bool invertQ) noexcept
+    bool invertQ,
+    bool& inputDone) noexcept
 {
-    if (inCount == 0 || outMax == 0)
+    if (inCount == 0) {
+        inputDone = true;
         return 0;
+    }
+    if (outMax == 0) {
+        inputDone = false;
+        return 0;
+    }
 
     const float* inF = static_cast<const float*>(inBuf);
     const int8_t* in8 = static_cast<const int8_t*>(inBuf);
@@ -681,10 +698,13 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
     if (generated < outMax && posQ32 < endPosQ32) {
         generated += mixLinearInterpNcoScalar(
             inBuf, isCF32, inCount, outDac + generated, outMax - generated,
-            posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ);
+            posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
     } else if (posQ32 >= endPosQ32) {
         loadSampleQ8(inCount - 1, prevI, prevQ);
         posQ32 -= endPosQ32;
+        inputDone = true;
+    } else {
+        inputDone = false;
     }
 
     return generated;
@@ -704,18 +724,19 @@ inline size_t mixLinearInterpNco(
     uint32_t& ncoPhase,
     uint32_t ncoStep,
     int32_t gainQ8,
-    bool invertQ) noexcept
+    bool invertQ,
+    bool& inputDone) noexcept
 {
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
     if (cpuHasAvx2()) {
         return mixLinearInterpNcoAvx2(
             inBuf, isCF32, inCount, outDac, outMax,
-            posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ);
+            posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
     }
 #endif
     return mixLinearInterpNcoScalar(
         inBuf, isCF32, inCount, outDac, outMax,
-        posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ);
+        posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
 }
 
 // ---------------- CONTINUOUS LINEAR RESAMPLER FOR BASEBAND DUAL-IQ ----------------
@@ -733,10 +754,17 @@ inline size_t mixLinearInterpDualIqScalar(
     uint64_t stepQ32,
     int32_t& prevI,
     int32_t& prevQ,
-    int32_t gainQ8) noexcept
+    int32_t gainQ8,
+    bool& inputDone) noexcept
 {
-    if (inCount == 0 || outMax == 0)
+    if (inCount == 0) {
+        inputDone = true;
         return 0;
+    }
+    if (outMax == 0) {
+        inputDone = false;
+        return 0;
+    }
 
     const float* inF = static_cast<const float*>(inBuf);
     const int8_t* in8 = static_cast<const int8_t*>(inBuf);
@@ -793,6 +821,9 @@ inline size_t mixLinearInterpDualIqScalar(
     if (pos >= endPosQ32) {
         loadSampleQ8(inCount - 1, prevI, prevQ);
         pos -= endPosQ32;
+        inputDone = true;
+    } else {
+        inputDone = false;
     }
 
     posQ32 = pos;
@@ -811,10 +842,17 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
     uint64_t stepQ32,
     int32_t& prevI,
     int32_t& prevQ,
-    int32_t gainQ8) noexcept
+    int32_t gainQ8,
+    bool& inputDone) noexcept
 {
-    if (inCount == 0 || outMax == 0)
+    if (inCount == 0) {
+        inputDone = true;
         return 0;
+    }
+    if (outMax == 0) {
+        inputDone = false;
+        return 0;
+    }
 
     const float* inF = static_cast<const float*>(inBuf);
     const int8_t* in8 = static_cast<const int8_t*>(inBuf);
@@ -896,10 +934,13 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
     if (generated < outMax && posQ32 < endPosQ32) {
         generated += mixLinearInterpDualIqScalar(
             inBuf, isCF32, inCount, outG + generated, outB + generated, outMax - generated,
-            posQ32, stepQ32, prevI, prevQ, gainQ8);
+            posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
     } else if (posQ32 >= endPosQ32) {
         loadSampleQ8(inCount - 1, prevI, prevQ);
         posQ32 -= endPosQ32;
+        inputDone = true;
+    } else {
+        inputDone = false;
     }
 
     return generated;
@@ -917,18 +958,19 @@ inline size_t mixLinearInterpDualIq(
     uint64_t stepQ32,
     int32_t& prevI,
     int32_t& prevQ,
-    int32_t gainQ8) noexcept
+    int32_t gainQ8,
+    bool& inputDone) noexcept
 {
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
     if (cpuHasAvx2()) {
         return mixLinearInterpDualIqAvx2(
             inBuf, isCF32, inCount, outG, outB, outMax,
-            posQ32, stepQ32, prevI, prevQ, gainQ8);
+            posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
     }
 #endif
     return mixLinearInterpDualIqScalar(
         inBuf, isCF32, inCount, outG, outB, outMax,
-        posQ32, stepQ32, prevI, prevQ, gainQ8);
+        posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
 }
 
 } // namespace fl2k_dsp

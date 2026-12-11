@@ -311,7 +311,7 @@ void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
 
     // Do not disturb the shared PLL if another virtual TX channel is currently transmitting
     const uint8_t activeMask = _core->activePinMask();
-    const uint8_t otherPins = static_cast<uint8_t>(activeMask & ~_claimedPinMask);
+    const uint8_t otherPins = static_cast<uint8_t>(activeMask & ~_claimedPinMask.load());
     if (otherPins != 0)
         return;
 
@@ -335,7 +335,7 @@ void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
             "auto_dac_rate: adjusting FL2000 PLL clock to %.3f MS/s for RF=%.3f MHz",
             static_cast<double>(optHz) / 1e6,
             rfHz / 1e6);
-        _core->requestDacRate(optHz);
+        _core->requestDacRate(optHz, _claimedPinMask.load());
     }
 }
 
@@ -489,7 +489,7 @@ void SoapyFL2K::setSampleRate(const int direction, const size_t, const double ra
         const uint32_t hwTarget = (clampedHost < 7700000.0)
             ? static_cast<uint32_t>(_dacTargetRate.load())
             : static_cast<uint32_t>(clampedHost);
-        _core->requestDacRate(hwTarget);
+        _core->requestDacRate(hwTarget, _claimedPinMask.load());
     }
 
     for (size_t ch = 0; ch < _numTxChannels; ++ch) {

@@ -210,9 +210,9 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     const uint32_t hwTarget = (_hostSampleRate.load() >= 7700000.0)
         ? static_cast<uint32_t>(_hostSampleRate.load())
         : (canAutoClock
-                ? computeOptimalDacRate(_chan[0].centerFreq.load(), _dacTargetRate.load())
-                : static_cast<uint32_t>(_dacTargetRate.load()));
-    _core->requestDacRate(hwTarget);
+                  ? computeOptimalDacRate(_chan[0].centerFreq.load(), _dacTargetRate.load())
+                  : static_cast<uint32_t>(_dacTargetRate.load()));
+    _core->requestDacRate(hwTarget, mask);
 
     if (_core->startPins(mask) < 0) {
         return SOAPY_SDR_STREAM_ERROR;
@@ -246,9 +246,9 @@ int SoapyFL2K::deactivateStream(SoapySDR::Stream* stream, const int, const long 
     }
     _writeOffset = 0;
 
-    if (_claimedPinMask != 0) {
-        _core->stopPins(_claimedPinMask);
-        _claimedPinMask = 0;
+    const uint8_t mask = _claimedPinMask.exchange(0);
+    if (mask != 0) {
+        _core->stopPins(mask);
     }
     return 0;
 }
@@ -317,9 +317,11 @@ int SoapyFL2K::writeStream(
     const long minHwTimeoutUs = static_cast<long>((4.0 * static_cast<double>(FL2K_BUF_LEN) * 1000000.0) / dacFs) + 50000L;
     const long effectiveTimeoutUs = std::max(timeoutUs, minHwTimeoutUs);
 
+    const uint8_t pinMask = _claimedPinMask.load();
+
     auto ensureSlots = [&]() -> int {
         for (size_t p = 0; p < MAX_TX_CHANNELS; ++p) {
-            if (!(_claimedPinMask & (1u << p)))
+            if (!(pinMask & (1u << p)))
                 continue;
             if (_curSlot[p] >= 0)
                 continue;
@@ -342,7 +344,7 @@ int SoapyFL2K::writeStream(
     auto commitSlotsIfFull = [&]() {
         if (_writeOffset == FL2K_BUF_LEN) {
             for (size_t p = 0; p < MAX_TX_CHANNELS; ++p) {
-                if ((_claimedPinMask & (1u << p)) && _curSlot[p] >= 0) {
+                if ((pinMask & (1u << p)) && _curSlot[p] >= 0) {
                     _core->commitPinBuffer(p, _curSlot[p]);
                     _curSlot[p] = -1;
                 }
@@ -374,12 +376,9 @@ int SoapyFL2K::writeStream(
                 int32_t pI = _chan[0].prevI;
                 int32_t pQ = _chan[0].prevQ;
 
-                const uint64_t endPosQ32 = static_cast<uint64_t>(numElems) << 32;
-                inputDone = (posQ32 + static_cast<uint64_t>(space) * stepQ32) >= endPosQ32;
-
                 outGenerated = fl2k_dsp::mixLinearInterpDualIq(
                     buffs[0], isCF32, numElems, dstG, dstB, space,
-                    posQ32, stepQ32, pI, pQ, gainQ8);
+                    posQ32, stepQ32, pI, pQ, gainQ8, inputDone);
 
                 _chan[0].interpPosQ32 = posQ32;
                 _chan[0].prevI = pI;
@@ -400,13 +399,11 @@ int SoapyFL2K::writeStream(
                     int32_t pI = _chan[logicalCh].prevI;
                     int32_t pQ = _chan[logicalCh].prevQ;
                     uint32_t phase = _chan[logicalCh].ncoPhase;
-
-                    const uint64_t endPosQ32 = static_cast<uint64_t>(numElems) << 32;
-                    const bool willFinishInput = (posQ32 + static_cast<uint64_t>(space) * stepQ32) >= endPosQ32;
+                    bool chDone = true;
 
                     const size_t gen = fl2k_dsp::mixLinearInterpNco(
                         buffs[bIdx], isCF32, numElems, dst, space,
-                        posQ32, stepQ32, pI, pQ, phase, ncoStep, gainQ8, invQ);
+                        posQ32, stepQ32, pI, pQ, phase, ncoStep, gainQ8, invQ, chDone);
 
                     _chan[logicalCh].interpPosQ32 = posQ32;
                     _chan[logicalCh].prevI = pI;
@@ -415,7 +412,7 @@ int SoapyFL2K::writeStream(
 
                     if (logicalCh == leadCh) {
                         outGenerated = gen;
-                        inputDone = willFinishInput;
+                        inputDone = chDone;
                     }
 
                     if (_numTxChannels == 1 && frozenSelPin == 3 && gen > 0) {
@@ -425,13 +422,10 @@ int SoapyFL2K::writeStream(
                 }
             }
 
-            if (outGenerated == 0)
-                break;
-
             _writeOffset += outGenerated;
             commitSlotsIfFull();
 
-            if (inputDone)
+            if (inputDone || outGenerated == 0)
                 break;
         }
 
@@ -535,12 +529,35 @@ int SoapyFL2K::readStreamStatus(
         return SOAPY_SDR_TIMEOUT;
     }
 
-    chanMask = 1;
     flags = 0;
+    chanMask = 0;
 
-    const size_t pin = mapLogicalToPin(0);
-    if (_core->consumeUnderflows(pin, timeoutUs) > 0) {
+    if (_core->hasDeviceError()) {
+        chanMask = (_numTxChannels == 1) ? 1u : ((1u << _numTxChannels) - 1u);
+        return SOAPY_SDR_CORRUPTION;
+    }
+
+    const uint8_t pinMask = _claimedPinMask.load();
+    if (!_streamActive.load() || pinMask == 0) {
+        return SOAPY_SDR_TIMEOUT;
+    }
+
+    uint8_t underflowPins = 0;
+    if (_core->consumeUnderflowsMask(pinMask, timeoutUs, underflowPins) > 0) {
+        if (_numTxChannels == 1) {
+            // Single logical channel (covers single pin, VGA_RGB parallel, and dual_iq G+B)
+            chanMask = 1u;
+        } else {
+            // Multi-channel mode: map physical pin bitmask back to logical SoapySDR channel mask
+            chanMask = static_cast<size_t>(underflowPins);
+        }
         return SOAPY_SDR_UNDERFLOW;
     }
+
+    if (_core->hasDeviceError()) {
+        chanMask = (_numTxChannels == 1) ? 1u : ((1u << _numTxChannels) - 1u);
+        return SOAPY_SDR_CORRUPTION;
+    }
+
     return SOAPY_SDR_TIMEOUT;
 }
