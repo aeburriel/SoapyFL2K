@@ -579,11 +579,12 @@ uint32_t SoapyFL2K::selectHalfBandStages(size_t ch, double hostFs, double dacFs)
                 stages = 0; // Narrowband: Linear Fast-Path AVX2 already gives >65 dB image rejection
             }
         } else {
-            // Unset BW (GNU Radio 0 Hz or SDRangel full-Nyquist default): decide by host SR
-            if (hostFs <= 350000.0) {
-                stages = 2; // Very low SR (e.g. 250-350 kS/s WFM/MPX): 4x HB costs <0.03% CPU
-            } else if (hostFs <= 650000.0) {
-                stages = 1; // Low SR (e.g. 500 kS/s): 2x HB costs <0.05% CPU
+            // Unset BW: engage 4x HB up to 1.25 MS/s and 2x HB up to 2.5 MS/s
+            // for close-in image rejection and passband flatness at standard rates
+            if (hostFs <= 1250000.0) {
+                stages = 2;
+            } else if (hostFs <= 2500000.0) {
+                stages = 1;
             } else {
                 stages = 0;
             }
