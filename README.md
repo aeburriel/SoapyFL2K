@@ -2,18 +2,20 @@
 
 **SoapyFL2K** is a [SoapySDR](https://github.com/pothosware/SoapySDR) transmitter plugin for inexpensive USB 3.0 to VGA adapters based on the **Fresco Logic FL2000** chipset, powered by [Osmocom `osmo-fl2k`](https://osmocom.org/projects/osmo-fl2k/wiki).
 
-By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, **Blue**) continuously without HSYNC/VSYNC blanking intervals, SoapyFL2K turns a standard USB 3.0 VGA dongle into a wide-band, multi-channel Software-Defined Radio transmitter covering **VLF to L-Band (DC up to 1.8 GHz)** across multiple Nyquist zones, ready for **SDRangel**, **GNU Radio**, **Pothos**, and **Python/C++** applications.
+By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, **Blue**) continuously without HSYNC/VSYNC blanking intervals, SoapyFL2K turns a standard USB 3.0 VGA dongle into a wide-band, multi-channel Software-Defined Radio transmitter covering **VLF to L-Band (DC up to 1.8 GHz)** across multiple Nyquist zones, ready for **SDRangel**, **GNU Radio**, **Pothos**, **On Air**, and **Python/C++** applications.
 
 ---
 
 ## Key Features
 
 - **3 Independent Transmitters on a Single Dongle (`Fl2kSharedCore`):**
-  - **Asynchronous Virtual Devices (default, SDRangel-ready):** Enumerates each physical FL2000 adapter as three independent SoapySDR TX devices (`[VGA_R (Red)]`, `[VGA_G (Green)]`, `[VGA_B (Blue)]`) backed by a reference-counted shared USB DMA engine. You can open three independent TX tabs (`T1`, `T2`, `T3`) in **SDRangel** and start/stop or retune each channel asynchronously without interrupting the other two.
+  - **Asynchronous Virtual Devices (default, SDRangel-ready):** Enumerates each physical FL2000 adapter as three independent SoapySDR TX devices (`[VGA_R (Red / RGB)]`, `[VGA_G (Green / I+Q)]`, `[VGA_B (Blue / Q+I)]`) backed by a reference-counted shared USB DMA engine. You can open three independent TX tabs (`T1`, `T2`, `T3`) in **SDRangel** and start/stop or retune each channel asynchronously without interrupting the other two.
   - **Synchronous 3-Channel Mode (`channels=3`):** Exposes all 3 DACs in a single 3-channel SoapySDR stream for phase-coherent multi-channel transmission in Python or GNU Radio.
-- **`osmo-fl2k`-Compatible VGA Pinout:**
+- **`osmo-fl2k`-Compatible VGA Pinout & Flexible Baseband `dual_iq`:**
   - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), or parallel 3-DAC drive (`VGA_RGB`).
-  - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired as baseband **`I -> Green`** and **`Q -> Blue`** when `vga_mode=dual_iq` is selected, leaving Red free for simultaneous Direct-RF transmission.
+  - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired for external quadrature I/Q mixers via `vga_mode=dual_iq` (leaving Red completely free for simultaneous Direct-RF transmission):
+    - **`VGA_G` (`vchan=1`):** **`I -> Green`**, **`Q -> Blue`**
+    - **`VGA_B` (`vchan=2`):** **`I -> Blue`**, **`Q -> Green`** (hardware-free I/Q swap without crossing cables)
 - **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
 - **Hybrid Polyphase Half-Band (`x2` / `x4`) + Fast-Path AVX2 Linear DUC:** Accepts lightweight host baseband sample rates (`250 kS/s` – `7.7 MS/s`) and automatically engages a zero-allocation, stateful 11-tap polyphase Half-Band FIR cascade (`x1` / `x2` / `x4`, > 56 dB stopband rejection) based on the active `Bandwidth` and `SampleRate` (`interp_mode`), followed by a single-segment vectorized AVX2 linear resampler up to `185 MS/s` in both Direct-RF and `dual_iq` modes.
 - **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` up to `185 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
@@ -27,9 +29,9 @@ The FL2000 is an unfiltered 8-bit video DAC with a native **75 Ohm** output impe
 
 | VGA Pin | Signal | Impedance | Default Role in SoapyFL2K |
 |---|---|---|---|
-| **Pin 1** (Pin 6 GND) | **Red** | 75 Ohm | Classic Direct-RF output (compatible with `fl2k_fm` / `fl2k_file`) / Virtual Ch 0 |
-| **Pin 2** (Pin 7 GND) | **Green** | 75 Ohm | Independent RF Virtual Ch 1 / Baseband **I** output (`dual_iq` mode) |
-| **Pin 3** (Pin 8 GND) | **Blue** | 75 Ohm | Independent RF Virtual Ch 2 / Baseband **Q** output (`dual_iq` mode) |
+| **Pin 1** (Pin 6 GND) | **Red** | 75 Ohm | Classic Direct-RF output (compatible with `fl2k_fm` / `fl2k_file`) / Virtual Ch 0 (`VGA_R` or `VGA_RGB`) |
+| **Pin 2** (Pin 7 GND) | **Green** | 75 Ohm | Independent RF Virtual Ch 1 / Baseband **I** on `VGA_G` or **Q** on `VGA_B` (`dual_iq` mode) |
+| **Pin 3** (Pin 8 GND) | **Blue** | 75 Ohm | Independent RF Virtual Ch 2 / Baseband **Q** on `VGA_G` or **I** on `VGA_B` (`dual_iq` mode) |
 
 > **Warning:** Because there is no internal reconstruction filter, the DAC simultaneously emits the fundamental signal and Nyquist alias images at `k * dac_rate +/- f_RF`. **Always** use an appropriate analog low-pass filter (for VLF/HF) or band-pass filter (for VHF) and proper attenuation/shielding before connecting an antenna or power amplifier. Comply with all local radio spectrum regulations.
 
@@ -117,17 +119,19 @@ sdrangel --soapy
 
 1. Open **Device Sets -> Add Tx device set** to create `T1` (and optionally `T2` and `T3` for simultaneous multi-band transmission).
 2. Select any of the three independent virtual transmitters:
-   - `SoapySDR ... FL2000 #0 [VGA_R (Red)]`
-   - `SoapySDR ... FL2000 #0 [VGA_G (Green)]`
-   - `SoapySDR ... FL2000 #0 [VGA_B (Blue)]`
+  - `SoapySDR ... FL2000 #0 [VGA_R (Red / RGB)]`
+  - `SoapySDR ... FL2000 #0 [VGA_G (Green / I+Q)]`
+  - `SoapySDR ... FL2000 #0 [VGA_B (Blue / Q+I)]`
 3. Set **SR** (baseband sample rate) on each tab to **`1000000` – `3000000`** (`1–3 MS/s`). Each tab can run at a different baseband rate and modulation (e.g., AM on Red, SSB on Green, WFM on Blue).
 4. Set **`dac_rate`** in the device stream arguments to a common physical DAC clock, such as **`130000000` – `150000000`** (`130–150 MS/s`).
-5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**.
+5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**. *(Note: `0 dB` represents `-48 dBFS` minimum output amplitude).*
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
 7. **Pin routing (`RF out`) and conflict protection:**
-   - `[VGA_R (Red)]` defaults to `VGA_R`, and also offers `VGA_RGB` (clones the signal across all 3 pins when Green and Blue are idle).
-   - `[VGA_G (Green)]` and `[VGA_B (Blue)]` are locked to their respective physical DAC pins.
-   - Only `[VGA_G (Green)]` (`vchan=1`) exposes `vga_mode=dual_iq`, claiming **Green (I) + Blue (Q)** (`0x06`) while leaving `[VGA_R (Red)]` (`0x01`) completely free for simultaneous Direct-RF transmission.
+  - `[VGA_R (Red / RGB)]` defaults to `VGA_R`, and also offers `VGA_RGB` (clones the signal across all 3 pins when Green and Blue are idle).
+  - `[VGA_G (Green / I+Q)]` and `[VGA_B (Blue / Q+I)]` default to Direct-RF on their respective physical DAC pins (`vga_mode=auto`).
+  - Both `[VGA_G (Green / I+Q)]` (`vchan=1`) and `[VGA_B (Blue / Q+I)]` (`vchan=2`) expose `vga_mode=dual_iq`, claiming the physical Green + Blue pair (`0x06`) while leaving `[VGA_R (Red / RGB)]` (`0x01`) completely free for simultaneous Direct-RF transmission:
+    - Selecting `vga_mode=dual_iq` on **`VGA_G`** routes **`I -> Green, Q -> Blue`**.
+    - Selecting `vga_mode=dual_iq` on **`VGA_B`** routes **`I -> Blue, Q -> Green`** (allowing instant sideband/quadrature swap without rewiring BNC/SMA cables).
 
 ### 2. Multi-Channel Python Example (Synchronous 3-Channel VLF + HF + VHF)
 
@@ -223,12 +227,13 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `channels` | Device | `1` | Exposed TX channels per device (`1` for independent virtual devices, `3` for synchronous R/G/B) |
 | `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
 | `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR < 7.7 MS/s` |
-| `auto_dac_rate` | Stream (single-ch) | `false` | Automatically adjust PLL clock (`128–165 MS/s`) for RF `>= 55 MHz` when no peer pin is active to avoid `sinc` nulls and center alias lobes near `fs / 4` |
+| `auto_dac_rate` | Stream (single-ch) | `false` | Automatically adjust PLL clock (`128–165 MS/s`) for RF `>= 55 MHz` when no peer pin is active (and not in `dual_iq` mode) to avoid `sinc` nulls and center alias lobes near `fs / 4` |
 | `interp_mode` | Stream | `auto` | Baseband DUC filter cascade for `SR < 7.7 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
-| `vga_mode` | Stream | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green`, `Q -> Blue`, leaving `Red` free) |
+| `vga_mode` | Stream (`vchan=1,2`) | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green, Q -> Blue` on `VGA_G`; swapped `I -> Blue, Q -> Green` on `VGA_B`; leaves `Red` free) |
 | `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 
 > **Tip — Bandwidth-Driven Reconstruction Filtering (`interp_mode=auto`):** Setting an explicit baseband `Bandwidth` in SDRangel, GNU Radio, or via `setBandwidth()` dynamically controls the digital anti-imaging cascade when `SR < 7.7 MS/s`: narrowband signals (`BW <= 18%` of `SR`) run on the ultra-low-CPU **Linear Fast-Path AVX2** engine, medium-wide signals (`BW > 18%` of `SR` or `SR <= 650 kS/s`) engage **11-tap Half-Band `2x`**, and wideband signals (`BW > 35%` of `SR` or `SR <= 350 kS/s`) engage the **cascaded Half-Band `4x`** stage to flatten `sinc^2` passband droop and push close-in sampling images below `-56 dBc`.
+
 ---
 
 ## Author & Credits

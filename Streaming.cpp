@@ -67,12 +67,14 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
     };
     infos.push_back(interpArg);
 
-    if (_numTxChannels == 1 && _basePin == 1) {
+    if (_numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
         modeArg.value = "auto";
         modeArg.name = "VGA Output Mapping Mode";
-        modeArg.description = "auto (Direct-RF on Green) or dual_iq (baseband I->Green, Q->Blue)";
+        modeArg.description = (_basePin == 1)
+            ? "auto (Direct-RF on Green) or dual_iq (baseband I->Green, Q->Blue)"
+            : "auto (Direct-RF on Blue) or dual_iq (baseband I->Blue, Q->Green)";
         modeArg.type = SoapySDR::ArgInfo::STRING;
         modeArg.options = { "auto", "dual_iq" };
         infos.push_back(modeArg);
@@ -130,8 +132,8 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     }
 
     _forceDualIq = (args.count("vga_mode") && args.at("vga_mode") == "dual_iq");
-    if (_forceDualIq && (!isComplex || _numTxChannels != 1 || _basePin != 1 || chans.size() != 1 || chans[0] != 0)) {
-        throw std::runtime_error("SoapyFL2K: vga_mode=dual_iq is only supported on virtual channel VGA_G (vchan=1)");
+    if (_forceDualIq && (!isComplex || _numTxChannels != 1 || (_basePin != 1 && _basePin != 2) || chans.size() != 1 || chans[0] != 0)) {
+        throw std::runtime_error("SoapyFL2K: vga_mode=dual_iq is only supported on virtual channels VGA_G (vchan=1) or VGA_B (vchan=2)");
     }
 
     _autoNyquistConjugate = !(args.count("nyquist_conjugate") && args.at("nyquist_conjugate") == "false");
@@ -223,12 +225,12 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     _writeOffset = 0;
 
     // Freeze pin topology for the lifetime of this active stream to prevent hot-switch race crashes
-    _streamDualIq = _isComplexFormat && _numTxChannels == 1 && _basePin == 1 && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq;
+    _streamDualIq = _isComplexFormat && _numTxChannels == 1 && (_basePin == 1 || _basePin == 2) && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq;
     _streamSelectedPin = _selectedPin.load();
 
     uint8_t mask = 0;
     if (_streamDualIq) {
-        mask = (1u << 1) | (1u << 2); // Green (I) + Blue (Q)
+        mask = (1u << 1) | (1u << 2); // Green + Blue (I/Q pair)
     } else if (_numTxChannels == 1 && _streamSelectedPin == 3) {
         mask = 0x07;
     } else if (_numTxChannels == 1) {
@@ -355,6 +357,8 @@ int SoapyFL2K::writeStream(
     const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32);
 
     const bool useDualIq = _streamDualIq;
+    const size_t dualPinI = (_basePin == 2) ? 2 : 1;
+    const size_t dualPinQ = (_basePin == 2) ? 1 : 2;
     const int frozenSelPin = _streamSelectedPin;
     auto frozenMapPin = [&](size_t logicalCh) noexcept -> size_t {
         if (_numTxChannels == 1) {
@@ -501,8 +505,8 @@ int SoapyFL2K::writeStream(
             bool anyZeroOut = false;
 
             if (useDualIq && prep[0].ptr != nullptr) {
-                int8_t* dstG = _core->pinBufferPtr(1, _curSlot[1]) + _writeOffset;
-                int8_t* dstB = _core->pinBufferPtr(2, _curSlot[2]) + _writeOffset;
+                int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
+                int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
                 const int32_t gainQ8 = _chan[0].gainScaleQ8.load();
 
                 uint64_t posQ32 = _chan[0].interpPosQ32;
@@ -511,7 +515,7 @@ int SoapyFL2K::writeStream(
                 bool iqDone = true;
 
                 outGenerated = fl2k_dsp::mixLinearInterpDualIq(
-                    prep[0].ptr, prep[0].fmt, prep[0].count, dstG, dstB, space,
+                    prep[0].ptr, prep[0].fmt, prep[0].count, dstI, dstQ, space,
                     posQ32, prep[0].stepQ32, pI, pQ, gainQ8, iqDone);
 
                 _chan[0].interpPosQ32 = posQ32;
@@ -590,8 +594,8 @@ int SoapyFL2K::writeStream(
         const size_t chunk = std::min(space, numElems - consumed);
 
         if (useDualIq && buffs[0] != nullptr) {
-            int8_t* dstG = _core->pinBufferPtr(1, _curSlot[1]) + _writeOffset;
-            int8_t* dstB = _core->pinBufferPtr(2, _curSlot[2]) + _writeOffset;
+            int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
+            int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
             const int32_t gainQ8 = _chan[0].gainScaleQ8.load();
 
             if (isFloat) {
@@ -604,14 +608,14 @@ int SoapyFL2K::writeStream(
                         fi = 0.0f;
                     if (!(fq == fq))
                         fq = 0.0f;
-                    dstG[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fi)) * scale));
-                    dstB[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fq)) * scale));
+                    dstI[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fi)) * scale));
+                    dstQ[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fq)) * scale));
                 }
             } else {
                 const int8_t* in = static_cast<const int8_t*>(buffs[0]) + consumed * 2;
                 for (size_t i = 0; i < chunk; ++i) {
-                    dstG[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i]) * gainQ8) >> 8);
-                    dstB[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i + 1]) * gainQ8) >> 8);
+                    dstI[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i]) * gainQ8) >> 8);
+                    dstQ[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i + 1]) * gainQ8) >> 8);
                 }
             }
         } else {

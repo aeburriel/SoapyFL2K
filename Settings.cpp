@@ -114,9 +114,11 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
 {
     SoapySDR::Kwargs info;
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
-        const bool iqMode = (_numTxChannels == 1) && (_basePin == 1) && _forceDualIq;
+        const bool iqMode = (_numTxChannels == 1) && (_basePin == 1 || _basePin == 2) && _forceDualIq;
         if (iqMode) {
-            info["vga_pin"] = "VGA_G (I) + VGA_B (Q)";
+            info["vga_pin"] = (_basePin == 1)
+                ? "VGA_G (I) + VGA_B (Q)"
+                : "VGA_B (I) + VGA_G (Q)";
         } else {
             const int pin = (_numTxChannels == 1) ? _selectedPin.load() : static_cast<int>(channel);
             info["vga_pin"] = kVgaChannelNames[pin];
@@ -313,7 +315,7 @@ uint32_t SoapyFL2K::computeOptimalDacRate(double rfHz, double preferredHz) noexc
 
 void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
 {
-    if (!_autoDacRate.load() || _numTxChannels != 1 || _hostSampleRate.load() >= 7700000.0)
+    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq || _hostSampleRate.load() >= 7700000.0)
         return;
 
     // Do not disturb the shared PLL if another virtual TX channel is currently transmitting
@@ -327,7 +329,7 @@ void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
         const double half = 0.5 * curFs;
         const uint64_t zIdx = static_cast<uint64_t>(std::floor(rfHz / half));
         const bool even = (((zIdx + 1ULL) & 1ULL) == 0ULL);
-        const double rem = std::max(0.0, rfHz - (std::floor(rfHz / curFs) * curFs));
+        const double rem = std::max(0.0, rfHz - (static_cast<double>(std::floor(rfHz / curFs)) * curFs));
         const double alias = even ? (curFs - rem) : rem;
         // Hysteresis window [0.18*fs, 0.32*fs]: skip USB PLL retune during fine frequency tuning
         if (alias >= (0.18 * curFs) && alias <= (0.32 * curFs)) {
@@ -351,10 +353,11 @@ void SoapyFL2K::updateChannelNco(size_t ch)
     if (ch >= MAX_TX_CHANNELS)
         return;
 
+    const bool iqMode = (_numTxChannels == 1) && (_basePin == 1 || _basePin == 2) && _forceDualIq;
     const double fs = _core->getEffectiveDacRate();
     const double fc = _chan[ch].centerFreq.load();
 
-    if (fc <= 0.0 || fs <= 0.0) {
+    if (iqMode || fc <= 0.0 || fs <= 0.0) {
         _chan[ch].ncoStep.store(0);
         _chan[ch].invertQ.store(false);
         _chan[ch].nyquistZone.store(1);
