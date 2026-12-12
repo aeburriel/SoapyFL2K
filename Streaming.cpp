@@ -137,12 +137,14 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     }
 
     _autoNyquistConjugate = !(args.count("nyquist_conjugate") && args.at("nyquist_conjugate") == "false");
-    _autoDacRate.store(_numTxChannels == 1 && args.count("auto_dac_rate") && args.at("auto_dac_rate") == "true");
 
     if (args.count("dac_rate")) {
         const double dr = std::stod(args.at("dac_rate"));
         _dacTargetRate.store(std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, dr)));
     }
+
+    const bool explicitAutoDac = (args.count("auto_dac_rate") && args.at("auto_dac_rate") == "true");
+    _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq && explicitAutoDac);
 
     InterpMode imode = InterpMode::Auto;
     if (args.count("interp_mode")) {
@@ -158,7 +160,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     _interpMode.store(static_cast<int>(imode));
 
     if (_hostSampleRate.load() < 7700000.0) {
-        if (_autoDacRate.load()) {
+        if (_autoDacRate.load() && _chan[0].centerFreq.load() > 0.0) {
             maybeApplyAutoDacRate(_chan[0].centerFreq.load());
         } else {
             _core->requestDacRate(static_cast<uint32_t>(_dacTargetRate.load()));

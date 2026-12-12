@@ -126,9 +126,9 @@ private:
 
     struct ChannelState {
         std::atomic<double> centerFreq { 0.0 };
-        std::atomic<double> digitalGainDb { 42.0 };
+        std::atomic<double> digitalGainDb { 45.0 };
         std::atomic<double> bandwidth { 0.0 };
-        std::atomic<int32_t> gainScaleQ8 { 128 };
+        std::atomic<int32_t> gainScaleQ8 { 181 };
         std::atomic<uint32_t> ncoStep { 0 };
         std::atomic<bool> invertQ { false };
         std::atomic<uint32_t> nyquistZone { 1 };
