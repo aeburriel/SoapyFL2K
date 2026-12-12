@@ -226,9 +226,9 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `serial` | Device | `fl2k-0-R` | Virtual device serial (`fl2k-<idx>-R\|G\|B` or `fl2k-<idx>-multi`) |
 | `channels` | Device | `1` | Exposed TX channels per device (`1` for independent virtual devices, `3` for synchronous R/G/B) |
 | `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
-| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR < 7.7 MS/s` |
+| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR < 20 MS/s` |
 | `auto_dac_rate` | Stream (single-ch) | `false` | Automatically adjust PLL clock (`128–165 MS/s`) for RF `>= 55 MHz` when no peer pin is active (and not in `dual_iq` mode) to avoid `sinc` nulls and center alias lobes near `fs / 4` |
-| `interp_mode` | Stream | `auto` | Baseband DUC filter cascade for `SR < 7.7 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
+| `interp_mode` | Stream | `auto` | Baseband DUC filter cascade for `SR < 20 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
 | `vga_mode` | Stream (`vchan=1,2`) | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green, Q -> Blue` on `VGA_G`; swapped `I -> Blue, Q -> Green` on `VGA_B`; leaves `Red` free) |
 | `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 

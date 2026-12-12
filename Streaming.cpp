@@ -13,6 +13,17 @@
 #include <stdexcept>
 #include <thread>
 
+namespace {
+
+inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
+{
+    // Cap effective Q8 scale at 256 (48.0 dB full-scale) to prevent int16 SIMD wrap-around
+    const int64_t combined = (static_cast<int64_t>(gainQ8) * static_cast<int64_t>(sincCompQ8)) >> 8;
+    return static_cast<int32_t>(std::max<int64_t>(1LL, std::min<int64_t>(256LL, combined)));
+}
+
+} // namespace
+
 std::vector<std::string> SoapyFL2K::getStreamFormats(const int direction, const size_t) const
 {
     if (direction == SOAPY_SDR_TX) {
@@ -38,7 +49,7 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
     dacArg.key = "dac_rate";
     dacArg.value = "150000000";
     dacArg.name = "Physical DAC Sample Rate (Hz)";
-    dacArg.description = "Shared FL2000 hardware clock used when input sample rate is below 7.7 MS/s";
+    dacArg.description = "Shared FL2000 hardware clock used when input sample rate is below 20 MS/s";
     dacArg.type = SoapySDR::ArgInfo::FLOAT;
     infos.push_back(dacArg);
 
@@ -159,7 +170,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     }
     _interpMode.store(static_cast<int>(imode));
 
-    if (_hostSampleRate.load() < 7700000.0) {
+    if (_hostSampleRate.load() < MIN_DIRECT_DAC_RATE_HZ) {
         if (_autoDacRate.load() && _chan[0].centerFreq.load() > 0.0) {
             maybeApplyAutoDacRate(_chan[0].centerFreq.load());
         } else {
@@ -247,7 +258,7 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     }
 
     const bool canAutoClock = _autoDacRate.load() && _numTxChannels == 1 && (_core->activePinMask() == 0);
-    const uint32_t hwTarget = (_hostSampleRate.load() >= 7700000.0)
+    const uint32_t hwTarget = (_hostSampleRate.load() >= MIN_DIRECT_DAC_RATE_HZ)
         ? static_cast<uint32_t>(_hostSampleRate.load())
         : (canAutoClock
                   ? computeOptimalDacRate(_chan[0].centerFreq.load(), _dacTargetRate.load())
@@ -369,7 +380,7 @@ int SoapyFL2K::writeStream(
         return std::min<size_t>(2, logicalCh);
     };
 
-    const bool doUpsample = (hostFs < 7700000.0) && _isComplexFormat;
+    const bool doUpsample = (hostFs < MIN_DIRECT_DAC_RATE_HZ) && _isComplexFormat;
 
     const long minHwTimeoutUs = static_cast<long>((4.0 * static_cast<double>(FL2K_BUF_LEN) * 1000000.0) / dacFs) + 50000L;
     const long effectiveTimeoutUs = std::max(timeoutUs, minHwTimeoutUs);
@@ -463,7 +474,11 @@ int SoapyFL2K::writeStream(
                 _chan[ch].hb2HistQ.fill(0);
             }
 
-            const int32_t gainQ8 = _chan[ch].gainScaleQ8.load();
+            // Fold bounded sinc compensation into effective Q8 gain before Half-Band / linear stages
+            const int32_t gainQ8 = combineGainAndSincQ8(
+                _chan[ch].gainScaleQ8.load(std::memory_order_relaxed),
+                _chan[ch].sincCompScaleQ8.load(std::memory_order_relaxed));
+
             if (stages == 0) {
                 prep[ch].ptr = buffs[bIdx];
                 prep[ch].count = numElems;
@@ -509,7 +524,9 @@ int SoapyFL2K::writeStream(
             if (useDualIq && prep[0].ptr != nullptr) {
                 int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
                 int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
-                const int32_t gainQ8 = _chan[0].gainScaleQ8.load();
+                const int32_t gainQ8 = combineGainAndSincQ8(
+                    _chan[0].gainScaleQ8.load(std::memory_order_relaxed),
+                    _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
 
                 uint64_t posQ32 = _chan[0].interpPosQ32;
                 int32_t pI = _chan[0].prevI;
@@ -537,7 +554,9 @@ int SoapyFL2K::writeStream(
 
                     int8_t* dst = _core->pinBufferPtr(targetPin, _curSlot[targetPin]) + _writeOffset;
                     const uint32_t ncoStep = _chan[logicalCh].ncoStep.load();
-                    const int32_t gainQ8 = _chan[logicalCh].gainScaleQ8.load();
+                    const int32_t gainQ8 = combineGainAndSincQ8(
+                        _chan[logicalCh].gainScaleQ8.load(std::memory_order_relaxed),
+                        _chan[logicalCh].sincCompScaleQ8.load(std::memory_order_relaxed));
                     const bool invQ = _chan[logicalCh].invertQ.load();
 
                     uint64_t posQ32 = _chan[logicalCh].interpPosQ32;
@@ -598,7 +617,9 @@ int SoapyFL2K::writeStream(
         if (useDualIq && buffs[0] != nullptr) {
             int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
             int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
-            const int32_t gainQ8 = _chan[0].gainScaleQ8.load();
+            const int32_t gainQ8 = combineGainAndSincQ8(
+                _chan[0].gainScaleQ8.load(std::memory_order_relaxed),
+                _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
 
             if (isFloat) {
                 const float* in = static_cast<const float*>(buffs[0]) + consumed * 2;
@@ -629,7 +650,9 @@ int SoapyFL2K::writeStream(
 
                 int8_t* dst = _core->pinBufferPtr(targetPin, _curSlot[targetPin]) + _writeOffset;
                 const uint32_t step = _chan[logicalCh].ncoStep.load();
-                const int32_t gainQ8 = _chan[logicalCh].gainScaleQ8.load();
+                const int32_t gainQ8 = combineGainAndSincQ8(
+                    _chan[logicalCh].gainScaleQ8.load(std::memory_order_relaxed),
+                    _chan[logicalCh].sincCompScaleQ8.load(std::memory_order_relaxed));
                 const float scale = (127.0f * static_cast<float>(gainQ8)) / 256.0f;
                 const bool invQ = _chan[logicalCh].invertQ.load();
                 uint32_t phase = _chan[logicalCh].ncoPhase;

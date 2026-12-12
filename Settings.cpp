@@ -315,7 +315,7 @@ uint32_t SoapyFL2K::computeOptimalDacRate(double rfHz, double preferredHz) noexc
 
 void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
 {
-    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq || _hostSampleRate.load() >= 7700000.0)
+    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq || _hostSampleRate.load() >= MIN_DIRECT_DAC_RATE_HZ)
         return;
 
     if (rfHz <= 0.0 || _claimedPinMask.load() == 0)
@@ -365,6 +365,7 @@ void SoapyFL2K::updateChannelNco(size_t ch)
         _chan[ch].invertQ.store(false);
         _chan[ch].nyquistZone.store(1);
         _chan[ch].sincLossDb.store(0.0);
+        _chan[ch].sincCompScaleQ8.store(256);
         return;
     }
 
@@ -383,17 +384,25 @@ void SoapyFL2K::updateChannelNco(size_t ch)
     _chan[ch].invertQ.store(_autoNyquistConjugate && evenZone);
     _chan[ch].nyquistZone.store(zone);
 
+    // Compute zero-order-hold sinc roll-off in dB at the target RF frequency
     const double x = M_PI * fc / fs;
     const double sincVal = (x > 1e-9) ? std::abs(std::sin(x) / x) : 1.0;
     const double sincLossDb = (sincVal > 1e-6) ? (20.0 * std::log10(sincVal)) : -120.0;
     _chan[ch].sincLossDb.store(sincLossDb);
+
+    // Cap inverse-sinc compensation to avoid clipping and excessive noise boost near deep nulls
+    constexpr double kMaxSincCompDb = 6.0;
+    const double compDb = (sincLossDb < 0.0) ? std::min(kMaxSincCompDb, -sincLossDb) : 0.0;
+    const double compLinear = std::pow(10.0, compDb / 20.0);
+    const int32_t compQ8 = std::max(256, std::min(512, static_cast<int32_t>(std::lround(compLinear * 256.0))));
+    _chan[ch].sincCompScaleQ8.store(compQ8);
 
     const int pin = (_numTxChannels == 1 && ch == 0) ? _selectedPin.load() : static_cast<int>(ch);
 
     if (zone > 1) {
         SoapySDR::logf(
             SOAPY_SDR_INFO,
-            "Channel %s: RF=%.3f MHz -> Nyquist zone %u (DAC=%.2f MS/s, NCO=%.3f MHz, invQ=%s, sinc=%.1f dB, ppm=%.1f)",
+            "Channel %s: RF=%.3f MHz -> Nyquist zone %u (DAC=%.2f MS/s, NCO=%.3f MHz, invQ=%s, sinc=%.1f dB, comp=+%.1f dB, ppm=%.1f)",
             kVgaChannelNames[pin],
             fc / 1e6,
             zone,
@@ -401,22 +410,27 @@ void SoapyFL2K::updateChannelNco(size_t ch)
             basebandAlias / 1e6,
             evenZone ? "YES" : "NO",
             sincLossDb,
+            compDb,
             _core->getPpm());
+    }
 
-        const double guardHz = 2500000.0;
-        if (!_autoDacRate.load() && (basebandAlias < guardHz || (halfFs - basebandAlias) < guardHz)) {
-            const uint32_t bestFs = computeOptimalDacRate(fc, _dacTargetRate.load());
-            SoapySDR::logf(
-                SOAPY_SDR_WARNING,
-                "Channel %s: RF=%.3f MHz is near a Nyquist null/boundary at DAC=%.2f MS/s (NCO=%.2f MHz). "
-                "Enable auto_dac_rate=true or set dac_rate=%u (%.2f MS/s) to maximize RF output.",
-                kVgaChannelNames[pin],
-                fc / 1e6,
-                fs / 1e6,
-                basebandAlias / 1e6,
-                bestFs,
-                static_cast<double>(bestFs) / 1e6);
-        }
+    // Always warn when sinc attenuation is substantial or RF sits close to a Nyquist zone boundary/null
+    const double guardHz = 2500000.0;
+    const bool nearBoundary = (basebandAlias < guardHz || (halfFs - basebandAlias) < guardHz);
+    if (sincLossDb <= -6.0 || (zone > 1 && nearBoundary)) {
+        const uint32_t bestFs = computeOptimalDacRate(fc, _dacTargetRate.load());
+        SoapySDR::logf(
+            SOAPY_SDR_WARNING,
+            "Channel %s: RF=%.3f MHz is near a sinc null/Nyquist boundary at DAC=%.2f MS/s (NCO=%.2f MHz, sinc=%.1f dB, comp=+%.1f dB). "
+            "Enable auto_dac_rate=true or set dac_rate=%u (%.2f MS/s) to maximize RF output.",
+            kVgaChannelNames[pin],
+            fc / 1e6,
+            fs / 1e6,
+            basebandAlias / 1e6,
+            sincLossDb,
+            compDb,
+            bestFs,
+            static_cast<double>(bestFs) / 1e6);
     }
 }
 
@@ -497,10 +511,10 @@ void SoapyFL2K::setSampleRate(const int direction, const size_t, const double ra
     _hostSampleRate.store(clampedHost);
 
     const double rfHz = _chan[0].centerFreq.load();
-    if (clampedHost < 7700000.0 && _autoDacRate.load() && _numTxChannels == 1 && !_forceDualIq && rfHz > 0.0) {
+    if (clampedHost < MIN_DIRECT_DAC_RATE_HZ && _autoDacRate.load() && _numTxChannels == 1 && !_forceDualIq && rfHz > 0.0) {
         maybeApplyAutoDacRate(rfHz);
     } else {
-        const uint32_t hwTarget = (clampedHost < 7700000.0)
+        const uint32_t hwTarget = (clampedHost < MIN_DIRECT_DAC_RATE_HZ)
             ? static_cast<uint32_t>(_dacTargetRate.load())
             : static_cast<uint32_t>(clampedHost);
         _core->requestDacRate(hwTarget, _claimedPinMask.load());
@@ -552,7 +566,7 @@ SoapySDR::RangeList SoapyFL2K::getBandwidthRange(const int, const size_t) const
 
 uint32_t SoapyFL2K::selectHalfBandStages(size_t ch, double hostFs, double dacFs) const noexcept
 {
-    if (ch >= MAX_TX_CHANNELS || hostFs >= 7700000.0 || hostFs <= 0.0 || dacFs <= hostFs)
+    if (ch >= MAX_TX_CHANNELS || hostFs >= MIN_DIRECT_DAC_RATE_HZ || hostFs <= 0.0 || dacFs <= hostFs)
         return 0;
 
     const auto mode = static_cast<InterpMode>(_interpMode.load(std::memory_order_relaxed));
