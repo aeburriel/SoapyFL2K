@@ -44,6 +44,10 @@ SoapyFL2K::SoapyFL2K(const SoapySDR::Kwargs& args)
     }
     _selectedPin.store(static_cast<int>(_basePin));
 
+    // Allow explicit opt-in to direct 1:1 DAC sample rates above MAX_DUC_HOST_RATE_HZ
+    _allowDirectDacRates = args.count("direct_sr")
+        && (args.at("direct_sr") == "true" || args.at("direct_sr") == "1");
+
     const char* envCh = std::getenv("SOAPY_FL2K_CHANNELS");
     const bool isVirtualSingle = args.count("vchan")
         || (args.count("serial") && args.at("serial").find("-multi") == std::string::npos);
@@ -315,7 +319,7 @@ uint32_t SoapyFL2K::computeOptimalDacRate(double rfHz, double preferredHz) noexc
 
 void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
 {
-    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq || _hostSampleRate.load() >= MIN_DIRECT_DAC_RATE_HZ)
+    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq || _hostSampleRate.load() > MAX_DUC_HOST_RATE_HZ)
         return;
 
     if (rfHz <= 0.0 || _claimedPinMask.load() == 0)
@@ -502,26 +506,32 @@ SoapySDR::RangeList SoapyFL2K::getFrequencyRange(const int direction, const size
 
 void SoapyFL2K::setSampleRate(const int direction, const size_t, const double rate)
 {
+    const double maxAllowed = _allowDirectDacRates ? MAX_DAC_RATE_HZ : MAX_DUC_HOST_RATE_HZ;
+
     if (direction == SOAPY_SDR_RX) {
-        _rxSampleRate.store(std::max(250000.0, std::min(MAX_DAC_RATE_HZ, rate)));
+        _rxSampleRate.store(std::max(250000.0, std::min(maxAllowed, rate)));
         return;
     }
 
-    const double clampedHost = std::max(250000.0, std::min(MAX_DAC_RATE_HZ, rate));
+    const double clampedHost = std::max(250000.0, std::min(maxAllowed, rate));
     _hostSampleRate.store(clampedHost);
 
-    const double rfHz = _chan[0].centerFreq.load();
-    if (clampedHost < MIN_DIRECT_DAC_RATE_HZ && _autoDacRate.load() && _numTxChannels == 1 && !_forceDualIq && rfHz > 0.0) {
-        maybeApplyAutoDacRate(rfHz);
-    } else {
-        const uint32_t hwTarget = (clampedHost < MIN_DIRECT_DAC_RATE_HZ)
-            ? static_cast<uint32_t>(_dacTargetRate.load())
-            : static_cast<uint32_t>(clampedHost);
-        _core->requestDacRate(hwTarget, _claimedPinMask.load());
-    }
+    // Defer physical USB PLL reconfiguration while a TX stream is actively running to prevent
+    // concurrent libusb control/DMA races; activateStream() applies the new rate cleanly on restart.
+    if (!_streamActive.load(std::memory_order_acquire)) {
+        const double rfHz = _chan[0].centerFreq.load();
+        if (clampedHost <= MAX_DUC_HOST_RATE_HZ && _autoDacRate.load() && _numTxChannels == 1 && !_forceDualIq && rfHz > 0.0) {
+            maybeApplyAutoDacRate(rfHz);
+        } else {
+            const uint32_t hwTarget = (clampedHost <= MAX_DUC_HOST_RATE_HZ)
+                ? static_cast<uint32_t>(_dacTargetRate.load())
+                : static_cast<uint32_t>(clampedHost);
+            _core->requestDacRate(hwTarget, _claimedPinMask.load());
+        }
 
-    for (size_t ch = 0; ch < _numTxChannels; ++ch) {
-        updateChannelNco(ch);
+        for (size_t ch = 0; ch < _numTxChannels; ++ch) {
+            updateChannelNco(ch);
+        }
     }
 }
 
@@ -532,7 +542,10 @@ double SoapyFL2K::getSampleRate(const int direction, const size_t) const
 
 SoapySDR::RangeList SoapyFL2K::getSampleRateRange(const int, const size_t) const
 {
-    return { SoapySDR::Range(250000.0, MAX_DAC_RATE_HZ) };
+    // Cap default host sample rate at MAX_DUC_HOST_RATE_HZ (20 MS/s) for stability;
+    // allow up to MAX_DAC_RATE_HZ when direct_sr is explicitly enabled.
+    const double maxAllowed = _allowDirectDacRates ? MAX_DAC_RATE_HZ : MAX_DUC_HOST_RATE_HZ;
+    return { SoapySDR::Range(250000.0, maxAllowed) };
 }
 
 void SoapyFL2K::setBandwidth(const int direction, const size_t channel, const double bw)
@@ -566,7 +579,7 @@ SoapySDR::RangeList SoapyFL2K::getBandwidthRange(const int, const size_t) const
 
 uint32_t SoapyFL2K::selectHalfBandStages(size_t ch, double hostFs, double dacFs) const noexcept
 {
-    if (ch >= MAX_TX_CHANNELS || hostFs >= MIN_DIRECT_DAC_RATE_HZ || hostFs <= 0.0 || dacFs <= hostFs)
+    if (ch >= MAX_TX_CHANNELS || hostFs > MAX_DUC_HOST_RATE_HZ || hostFs <= 0.0 || dacFs <= hostFs)
         return 0;
 
     const auto mode = static_cast<InterpMode>(_interpMode.load(std::memory_order_relaxed));

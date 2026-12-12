@@ -49,7 +49,7 @@ SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const si
     dacArg.key = "dac_rate";
     dacArg.value = "150000000";
     dacArg.name = "Physical DAC Sample Rate (Hz)";
-    dacArg.description = "Shared FL2000 hardware clock used when input sample rate is below 20 MS/s";
+    dacArg.description = "Shared FL2000 hardware clock used when input sample rate is up to 20 MS/s";
     dacArg.type = SoapySDR::ArgInfo::FLOAT;
     infos.push_back(dacArg);
 
@@ -170,7 +170,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     }
     _interpMode.store(static_cast<int>(imode));
 
-    if (_hostSampleRate.load() < MIN_DIRECT_DAC_RATE_HZ) {
+    if (_hostSampleRate.load() <= MAX_DUC_HOST_RATE_HZ) {
         if (_autoDacRate.load() && _chan[0].centerFreq.load() > 0.0) {
             maybeApplyAutoDacRate(_chan[0].centerFreq.load());
         } else {
@@ -224,6 +224,7 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
         return 0;
     }
 
+    std::lock_guard<std::mutex> writeLock(_writeMutex);
     std::lock_guard<std::mutex> lock(_instMutex);
     if (_streamActive.load())
         return 0;
@@ -237,9 +238,11 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     _curSlot = { -1, -1, -1 };
     _writeOffset = 0;
 
-    // Freeze pin topology for the lifetime of this active stream to prevent hot-switch race crashes
+    // Freeze pin topology and host sample rate for the lifetime of this active stream
+    // to prevent mid-buffer PATH A/B switches and hot-reconfiguration race crashes
     _streamDualIq = _isComplexFormat && _numTxChannels == 1 && (_basePin == 1 || _basePin == 2) && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq;
     _streamSelectedPin = _selectedPin.load();
+    _streamHostSampleRate = std::max(250000.0, _hostSampleRate.load());
 
     uint8_t mask = 0;
     if (_streamDualIq) {
@@ -258,8 +261,8 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     }
 
     const bool canAutoClock = _autoDacRate.load() && _numTxChannels == 1 && (_core->activePinMask() == 0);
-    const uint32_t hwTarget = (_hostSampleRate.load() >= MIN_DIRECT_DAC_RATE_HZ)
-        ? static_cast<uint32_t>(_hostSampleRate.load())
+    const uint32_t hwTarget = (_streamHostSampleRate > MAX_DUC_HOST_RATE_HZ)
+        ? static_cast<uint32_t>(_streamHostSampleRate)
         : (canAutoClock
                   ? computeOptimalDacRate(_chan[0].centerFreq.load(), _dacTargetRate.load())
                   : static_cast<uint32_t>(_dacTargetRate.load()));
@@ -282,8 +285,8 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
         updateChannelNco(ch);
     }
 
-    _claimedPinMask = mask;
-    _streamActive.store(true);
+    _claimedPinMask.store(mask, std::memory_order_release);
+    _streamActive.store(true, std::memory_order_release);
     return 0;
 }
 
@@ -294,9 +297,13 @@ int SoapyFL2K::deactivateStream(SoapySDR::Stream* stream, const int, const long 
         return 0;
     }
 
-    if (!_streamActive.exchange(false))
+    if (!_streamActive.exchange(false, std::memory_order_acq_rel))
         return 0;
 
+    // Unblock any in-progress acquirePinBuffer() call before acquiring _writeMutex
+    _core->cancelPinWaits(_claimedPinMask.load(std::memory_order_acquire));
+
+    std::lock_guard<std::mutex> writeLock(_writeMutex);
     std::lock_guard<std::mutex> lock(_instMutex);
     for (size_t p = 0; p < MAX_TX_CHANNELS; ++p) {
         if (_curSlot[p] >= 0) {
@@ -306,7 +313,7 @@ int SoapyFL2K::deactivateStream(SoapySDR::Stream* stream, const int, const long 
     }
     _writeOffset = 0;
 
-    const uint8_t mask = _claimedPinMask.exchange(0);
+    const uint8_t mask = _claimedPinMask.exchange(0, std::memory_order_acq_rel);
     if (mask != 0) {
         _core->stopPins(mask);
     }
@@ -357,15 +364,16 @@ int SoapyFL2K::writeStream(
         return 0;
     if (numElems > MAX_WRITE_ELEMS)
         return SOAPY_SDR_OVERFLOW;
-    if (stream == reinterpret_cast<SoapySDR::Stream*>(&_rxStreamTag) || !_streamActive.load()) {
+    if (stream == reinterpret_cast<SoapySDR::Stream*>(&_rxStreamTag))
         return SOAPY_SDR_STREAM_ERROR;
-    }
+
+    std::lock_guard<std::mutex> writeLock(_writeMutex);
+    if (!_streamActive.load(std::memory_order_acquire))
+        return SOAPY_SDR_STREAM_ERROR;
     if (_core->hasDeviceError())
         return SOAPY_SDR_CORRUPTION;
-    if (numElems == 0 || buffs == nullptr)
-        return 0;
 
-    const double hostFs = std::max(250000.0, _hostSampleRate.load());
+    const double hostFs = _streamHostSampleRate;
     const double dacFs = _core->getEffectiveDacRate();
     const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32);
 
@@ -380,7 +388,7 @@ int SoapyFL2K::writeStream(
         return std::min<size_t>(2, logicalCh);
     };
 
-    const bool doUpsample = (hostFs < MIN_DIRECT_DAC_RATE_HZ) && _isComplexFormat;
+    const bool doUpsample = (hostFs <= MAX_DUC_HOST_RATE_HZ) && _isComplexFormat;
 
     const long minHwTimeoutUs = static_cast<long>((4.0 * static_cast<double>(FL2K_BUF_LEN) * 1000000.0) / dacFs) + 50000L;
     const long effectiveTimeoutUs = std::max(timeoutUs, minHwTimeoutUs);

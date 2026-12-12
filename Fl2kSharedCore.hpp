@@ -119,6 +119,23 @@ public:
         }
     }
 
+    // Wake up any blocked acquirePinBuffer() calls prior to taking _writeMutex during stream teardown
+    void cancelPinWaits(uint8_t pinMask)
+    {
+        if (pinMask == 0)
+            return;
+
+        for (size_t p = 0; p < NUM_PINS; ++p) {
+            if (pinMask & (1u << p)) {
+                auto& ring = _rings[p];
+                std::lock_guard<std::mutex> rLock(ring.mtx);
+                ring.active = false;
+                ring.cond.notify_all();
+            }
+        }
+        _statusCond.notify_all();
+    }
+
     // Activate one or more physical pins (bitmask: bit 0=R, bit 1=G, bit 2=B)
     int startPins(uint8_t pinMask)
     {
@@ -127,7 +144,7 @@ public:
 
         std::lock_guard<std::mutex> hwLock(_hwMutex);
 
-        // If a previous USB transfer died asynchronously, tear down stale state before restarting
+        // Only tear down and reopen if an actual asynchronous USB hardware error occurred
         if (_deviceError.load() && _activePinMask.load() == 0) {
             if (_txRunning.exchange(false) && _dev != nullptr) {
                 fl2k_stop_tx(_dev);
@@ -145,29 +162,24 @@ public:
             return -1;
         }
 
-        for (size_t p = 0; p < NUM_PINS; ++p) {
-            if (pinMask & (1u << p)) {
-                resetPinRing(p, true);
-            }
-        }
-
-        const uint8_t prevMask = _activePinMask.fetch_or(pinMask);
-        if (prevMask == 0 && !_txRunning.load()) {
+        // Start physical USB DMA engine once and keep it alive (fed by _zeroBuf when idle)
+        // to avoid libosmo-fl2k zero-copy teardown races on hot sample-rate changes.
+        if (!_txRunning.load()) {
             if (_needsReopen.load()) {
                 if (_dev != nullptr) {
                     fl2k_close(_dev);
                     _dev = nullptr;
                 }
                 if (fl2k_open(&_dev, _devIndex) < 0 || _dev == nullptr) {
-                    _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
-                    for (size_t p = 0; p < NUM_PINS; ++p) {
-                        if (pinMask & (1u << p))
-                            resetPinRing(p, false);
-                    }
                     SoapySDR::logf(SOAPY_SDR_ERROR, "Failed to reopen FL2000 #%u", _devIndex);
                     return -1;
                 }
                 _needsReopen.store(false);
+            }
+
+            for (auto& ring : _rings) {
+                std::lock_guard<std::mutex> rLock(ring.mtx);
+                ring.inFlightSlot = -1;
             }
 
             _deviceError.store(false);
@@ -179,11 +191,6 @@ public:
             if (r < 0) {
                 _txRunning.store(false);
                 _needsReopen.store(true);
-                _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
-                for (size_t p = 0; p < NUM_PINS; ++p) {
-                    if (pinMask & (1u << p))
-                        resetPinRing(p, false);
-                }
                 SoapySDR::logf(SOAPY_SDR_ERROR, "fl2k_start_tx failed with code %d", r);
                 return -1;
             }
@@ -193,7 +200,25 @@ public:
             if (actual > 0) {
                 _actualDacRate.store(static_cast<double>(actual));
             }
+        } else if (_dev != nullptr) {
+            // Engine already running cleanly on _zeroBuf: ensure latest requested DAC clock is applied
+            const uint32_t currentActual = fl2k_get_sample_rate(_dev);
+            if (currentActual == 0 || std::abs(static_cast<double>(currentActual) - static_cast<double>(_targetDacRate)) > 1.0) {
+                fl2k_set_sample_rate(_dev, _targetDacRate);
+                const uint32_t actual = fl2k_get_sample_rate(_dev);
+                if (actual > 0) {
+                    _actualDacRate.store(static_cast<double>(actual));
+                }
+            }
         }
+
+        for (size_t p = 0; p < NUM_PINS; ++p) {
+            if (pinMask & (1u << p)) {
+                resetPinRing(p, true);
+            }
+        }
+
+        _activePinMask.fetch_or(pinMask);
         return 0;
     }
 
@@ -204,27 +229,23 @@ public:
 
         std::lock_guard<std::mutex> hwLock(_hwMutex);
 
-        const uint8_t prev = _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
-        const uint8_t remaining = static_cast<uint8_t>(prev & ~pinMask);
+        _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
 
         for (size_t p = 0; p < NUM_PINS; ++p) {
             if (pinMask & (1u << p)) {
                 auto& ring = _rings[p];
                 std::lock_guard<std::mutex> rLock(ring.mtx);
                 ring.active = false;
+                ring.primed = false;
                 ring.readyQueue.clear();
                 ring.cond.notify_all();
             }
         }
         _statusCond.notify_all();
 
-        // Only stop physical USB engine when ALL 3 channels are stopped
-        if (remaining == 0 && _txRunning.exchange(false)) {
-            if (_dev != nullptr) {
-                fl2k_stop_tx(_dev);
-                _needsReopen.store(true);
-            }
-        }
+        // Keep the underlying libosmo-fl2k USB stream alive streaming _zeroBuf (0 V DC)
+        // instead of calling fl2k_stop_tx() on hot restarts, avoiding libosmo-fl2k's
+        // async libusb zero-copy cancellation segfault. Full teardown happens in ~Fl2kSharedCore().
     }
 
     // Acquire a writable FL2K_BUF_LEN buffer for a specific pin (0=R, 1=G, 2=B)

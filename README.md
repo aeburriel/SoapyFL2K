@@ -17,8 +17,8 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
     - **`VGA_G` (`vchan=1`):** **`I -> Green`**, **`Q -> Blue`**
     - **`VGA_B` (`vchan=2`):** **`I -> Blue`**, **`Q -> Green`** (hardware-free I/Q swap without crossing cables)
 - **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
-- **Hybrid Polyphase Half-Band (`x2` / `x4`) + Fast-Path AVX2 Linear DUC:** Accepts lightweight host baseband sample rates (`250 kS/s` – `7.7 MS/s`) and automatically engages a zero-allocation, stateful 11-tap polyphase Half-Band FIR cascade (`x1` / `x2` / `x4`, > 56 dB stopband rejection) based on the active `Bandwidth` and `SampleRate` (`interp_mode`), followed by a single-segment vectorized AVX2 linear resampler up to `185 MS/s` in both Direct-RF and `dual_iq` modes.
-- **Native High-Speed Direct Mode:** Supports direct 1:1 streaming from `7.7 MS/s` up to `185 MS/s` in complex (`CS8`, `CF32`) and real (`S8`, `F32`) sample formats.
+- **Hybrid Polyphase Half-Band (`x2` / `x4`) + Fast-Path AVX2 Linear DUC:** Accepts lightweight host baseband sample rates (`250 kS/s` – `20 MS/s`) and automatically engages a zero-allocation, stateful 11-tap polyphase Half-Band FIR cascade (`x1` / `x2` / `x4`, > 56 dB stopband rejection) based on the active `Bandwidth` and `SampleRate` (`interp_mode`), followed by a single-segment vectorized AVX2 linear resampler up to `185 MS/s` DAC clock in both Direct-RF and `dual_iq` modes.
+- **Native High-Speed Direct Mode:** Supports direct 1:1 streaming above `20 MS/s` up to `185 MS/s` when `direct_sr=true` is enabled (and `250 kS/s` – `20 MS/s` in real waveform mode when `direct_sr=true`), with bounded inverse-`sinc` compensation (up to `+6.0 dB`) and `sinc` null/Nyquist boundary warnings.
 - **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate`:** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and optionally tunes the FL2000 PLL (`128–165 MS/s`) via `auto_dac_rate` to keep carriers centered near `fs / 4` away from `sinc` nulls.
 
 ---
@@ -122,7 +122,7 @@ sdrangel --soapy
   - `SoapySDR ... FL2000 #0 [VGA_R (Red / RGB)]`
   - `SoapySDR ... FL2000 #0 [VGA_G (Green / I+Q)]`
   - `SoapySDR ... FL2000 #0 [VGA_B (Blue / Q+I)]`
-3. Set **SR** (baseband sample rate) on each tab to **`1000000` – `3000000`** (`1–3 MS/s`). Each tab can run at a different baseband rate and modulation (e.g., AM on Red, SSB on Green, WFM on Blue).
+3. Set **SR** (baseband sample rate) on each tab within **`250000` – `20000000`** (`250 kS/s` – `20 MS/s`, default cap for stability; e.g., `1–3 MS/s` for typical modulations). Each tab can run at a different baseband rate and modulation (e.g., AM on Red, SSB on Green, WFM on Blue).
 4. Set **`dac_rate`** in the device stream arguments to a common physical DAC clock, such as **`130000000` – `150000000`** (`130–150 MS/s`).
 5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**. *(Note: `0 dB` represents `-48 dBFS` minimum output amplitude).*
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
@@ -142,7 +142,7 @@ import numpy as np
 import SoapySDR
 from SoapySDR import SOAPY_SDR_TX, SOAPY_SDR_CF32
 
-sdr = SoapySDR.Device({"driver": "fl2k", "channels": "3"})
+sdr = SoapySDR.Device({"driver": "fl2k", "channels": "3", "direct_sr": "true"})
 sdr.setSampleRate(SOAPY_SDR_TX, 0, 2e6)          # 2 MS/s host rate -> upsampled to 150 MS/s DAC
 sdr.setFrequencyCorrection(SOAPY_SDR_TX, 0, 0.0) # Optional clock calibration in PPM
 
@@ -170,7 +170,7 @@ finally:
 
 ### 3. Direct High-Speed Real Waveform Mode (Arbitrary 3-Channel DAC)
 
-For direct arbitrary waveform generation at native DAC rates (`>= 7.7 MS/s`), open the stream with `SOAPY_SDR_S8` or `SOAPY_SDR_F32` and `setFrequency(SOAPY_SDR_TX, ch, 0.0)`:
+For direct arbitrary waveform generation at sample rates above `20 MS/s` (up to `185 MS/s`), pass `direct_sr=true` in the device arguments, open the stream with `SOAPY_SDR_S8` or `SOAPY_SDR_F32`, and set `setFrequency(SOAPY_SDR_TX, ch, 0.0)`:
 
 ```python
 import numpy as np
@@ -226,13 +226,14 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `serial` | Device | `fl2k-0-R` | Virtual device serial (`fl2k-<idx>-R\|G\|B` or `fl2k-<idx>-multi`) |
 | `channels` | Device | `1` | Exposed TX channels per device (`1` for independent virtual devices, `3` for synchronous R/G/B) |
 | `ppm` | Device | `0.0` | Initial clock frequency correction in PPM (`-2000` to `+2000`) |
-| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR < 20 MS/s` |
+| `direct_sr` | Device | `false` | Allow host sample rates above `20 MS/s` (up to `185 MS/s`); capped at `20 MS/s` by default for stability |
+| `dac_rate` | Stream | `150000000` | Shared physical FL2000 DAC clock in Hz (up to `185000000`) when host `SR <= 20 MS/s` |
 | `auto_dac_rate` | Stream (single-ch) | `false` | Automatically adjust PLL clock (`128–165 MS/s`) for RF `>= 55 MHz` when no peer pin is active (and not in `dual_iq` mode) to avoid `sinc` nulls and center alias lobes near `fs / 4` |
-| `interp_mode` | Stream | `auto` | Baseband DUC filter cascade for `SR < 20 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
+| `interp_mode` | Stream | `auto` | Baseband DUC filter cascade for `SR <= 20 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
 | `vga_mode` | Stream (`vchan=1,2`) | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green, Q -> Blue` on `VGA_G`; swapped `I -> Blue, Q -> Green` on `VGA_B`; leaves `Red` free) |
 | `nyquist_conjugate` | Stream | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 
-> **Tip — Bandwidth-Driven Reconstruction Filtering (`interp_mode=auto`):** Setting an explicit baseband `Bandwidth` in SDRangel, GNU Radio, or via `setBandwidth()` dynamically controls the digital anti-imaging cascade when `SR < 7.7 MS/s`: narrowband signals (`BW <= 18%` of `SR`) run on the ultra-low-CPU **Linear Fast-Path AVX2** engine, medium-wide signals (`BW > 18%` of `SR` or `SR <= 650 kS/s`) engage **11-tap Half-Band `2x`**, and wideband signals (`BW > 35%` of `SR` or `SR <= 350 kS/s`) engage the **cascaded Half-Band `4x`** stage to flatten `sinc^2` passband droop and push close-in sampling images below `-56 dBc`.
+> **Tip — Bandwidth-Driven Reconstruction Filtering (`interp_mode=auto`):** Setting an explicit baseband `Bandwidth` in SDRangel, GNU Radio, or via `setBandwidth()` dynamically controls the digital anti-imaging cascade when `SR <= 20 MS/s`: narrowband signals (`BW <= 18%` of `SR`) run on the ultra-low-CPU **Linear Fast-Path AVX2** engine, medium-wide signals (`BW > 18%` of `SR` or `SR <= 650 kS/s`) engage **11-tap Half-Band `2x`**, and wideband signals (`BW > 35%` of `SR` or `SR <= 350 kS/s`) engage the **cascaded Half-Band `4x`** stage to flatten `sinc^2` passband droop and push close-in sampling images below `-56 dBc`.
 
 ---
 

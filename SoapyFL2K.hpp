@@ -23,7 +23,7 @@ class SoapyFL2K : public SoapySDR::Device {
 public:
     static constexpr double MAX_RF_FREQ_HZ = 1800000000.0; // 1.8 GHz (up to 23rd Nyquist zone)
     static constexpr double MAX_DAC_RATE_HZ = 185000000.0; // Max overclocked FL2000 PLL rate
-    static constexpr double MIN_DIRECT_DAC_RATE_HZ = 20000000.0; // Use 150 MS/s AVX2 DUC below 20 MS/s
+    static constexpr double MAX_DUC_HOST_RATE_HZ = 20000000.0; // Default max host I/Q rate (150 MS/s AVX2 DUC up to 20 MS/s)
     static constexpr size_t MAX_TX_CHANNELS = 3;
     static constexpr size_t NUM_RX_CHANNELS = 1;
 
@@ -154,6 +154,7 @@ private:
     std::atomic<int> _selectedPin { 0 };
 
     mutable std::mutex _instMutex;
+    mutable std::mutex _writeMutex;
     std::atomic<double> _hostSampleRate { 2000000.0 };
     std::atomic<double> _dacTargetRate { 150000000.0 };
     std::array<ChannelState, MAX_TX_CHANNELS> _chan;
@@ -174,11 +175,13 @@ private:
     std::atomic<uint8_t> _claimedPinMask { 0 };
     bool _streamDualIq = false;
     int _streamSelectedPin = 0;
+    double _streamHostSampleRate = 2000000.0;
     std::string _streamFormat;
     std::vector<size_t> _activeChannels;
     bool _isComplexFormat = true;
     bool _forceDualIq = false;
     bool _autoNyquistConjugate = true;
+    bool _allowDirectDacRates = false;
     std::atomic<bool> _autoDacRate { false };
 
     std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
