@@ -191,11 +191,11 @@ private:
     std::string _streamFormat;
     std::vector<size_t> _activeChannels;
     bool _isComplexFormat = true;
-    bool _forceDualIq = false;
-    bool _autoNyquistConjugate = true;
+    std::atomic<bool> _forceDualIq { false };
+    std::atomic<bool> _autoNyquistConjugate { true };
     bool _allowDirectDacRates = false;
     std::atomic<bool> _autoDacRate { true };
-    bool _hasRuntimeSettings = false;
+    std::atomic<bool> _hasRuntimeSettings { false };
 
     std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
     size_t _writeOffset = 0;

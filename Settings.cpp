@@ -20,6 +20,20 @@ bool parseBoolSetting(const std::string& s) noexcept
     return (s == "true" || s == "1" || s == "True" || s == "TRUE" || s == "yes" || s == "on");
 }
 
+const char* interpModeToString(int modeVal) noexcept
+{
+    switch (modeVal) {
+    case 1:
+        return "fast";
+    case 2:
+        return "wideband_2x";
+    case 3:
+        return "wideband_4x";
+    default:
+        return "auto";
+    }
+}
+
 // Exact, zero-error FL2000 PLL frequencies (VCO in 700..930 MHz with integer /5 or /6 dividers).
 // Provides 2 MHz granularity across 140-158 MS/s to hit the maximum-power upper Nyquist lobe
 // crest above 1 GHz while covering the 140-165 MHz 2m VHF null via 120/125 MS/s.
@@ -173,7 +187,7 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
 {
     SoapySDR::Kwargs info;
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
-        const bool iqMode = (_numTxChannels == 1) && (_basePin == 1 || _basePin == 2) && _forceDualIq;
+        const bool iqMode = (_numTxChannels == 1) && (_basePin == 1 || _basePin == 2) && _forceDualIq.load();
         if (iqMode) {
             info["vga_pin"] = (_basePin == 1)
                 ? "VGA_G (I) + VGA_B (Q)"
@@ -357,7 +371,7 @@ uint32_t SoapyFL2K::computeOptimalDacRate(double rfHz, double preferredHz) noexc
 
 void SoapyFL2K::maybeApplyAutoDacRate(double rfHz)
 {
-    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq || _hostSampleRate.load() > MAX_DUC_HOST_RATE_HZ)
+    if (!_autoDacRate.load() || _numTxChannels != 1 || _forceDualIq.load() || _hostSampleRate.load() > MAX_DUC_HOST_RATE_HZ)
         return;
 
     if (rfHz <= 0.0 || !_core)
@@ -400,7 +414,7 @@ void SoapyFL2K::updateChannelNco(size_t ch)
     if (ch >= MAX_TX_CHANNELS)
         return;
 
-    const bool iqMode = (_numTxChannels == 1) && (_basePin == 1 || _basePin == 2) && _forceDualIq;
+    const bool iqMode = (_numTxChannels == 1) && (_basePin == 1 || _basePin == 2) && _forceDualIq.load();
     const double fs = _core->getEffectiveDacRate();
     const double fc = _chan[ch].centerFreq.load();
 
@@ -425,7 +439,7 @@ void SoapyFL2K::updateChannelNco(size_t ch)
 
     const uint32_t step = static_cast<uint32_t>(std::lround((basebandAlias / fs) * 4294967296.0));
     _chan[ch].ncoStep.store(step);
-    _chan[ch].invertQ.store(_autoNyquistConjugate && evenZone);
+    _chan[ch].invertQ.store(_autoNyquistConjugate.load() && evenZone);
     _chan[ch].nyquistZone.store(zone);
 
     // Compute zero-order-hold sinc roll-off in dB at the target RF frequency
@@ -561,7 +575,7 @@ void SoapyFL2K::setSampleRate(const int direction, const size_t, const double ra
     // concurrent libusb control/DMA races; activateStream() applies the new rate cleanly on restart.
     if (!_streamActive.load(std::memory_order_acquire)) {
         const double rfHz = _chan[0].centerFreq.load();
-        if (clampedHost <= MAX_DUC_HOST_RATE_HZ && _autoDacRate.load() && _numTxChannels == 1 && !_forceDualIq && rfHz > 0.0) {
+        if (clampedHost <= MAX_DUC_HOST_RATE_HZ && _autoDacRate.load() && _numTxChannels == 1 && !_forceDualIq.load() && rfHz > 0.0) {
             maybeApplyAutoDacRate(rfHz);
         } else {
             const uint32_t hwTarget = (clampedHost <= MAX_DUC_HOST_RATE_HZ)
@@ -725,14 +739,14 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
         autoDacArg.key = "auto_dac_rate";
         autoDacArg.value = _autoDacRate.load() ? "true" : "false";
         autoDacArg.name = "Auto-Optimize DAC Clock";
-        autoDacArg.description = "Automatically shift FL2000 PLL clock (128-156 MS/s) to avoid sinc nulls up to 1.8 GHz";
+        autoDacArg.description = "Automatically shift FL2000 PLL clock (120-158 MS/s) to avoid sinc nulls up to 1.8 GHz";
         autoDacArg.type = SoapySDR::ArgInfo::BOOL;
         infos.push_back(autoDacArg);
     }
 
     SoapySDR::ArgInfo interpArg;
     interpArg.key = "interp_mode";
-    interpArg.value = "auto";
+    interpArg.value = interpModeToString(_interpMode.load(std::memory_order_relaxed));
     interpArg.name = "Resampler Filter Cascade";
     interpArg.description = "Baseband anti-imaging Half-Band (x2/x4) + AVX2 Linear DUC mode";
     interpArg.type = SoapySDR::ArgInfo::STRING;
@@ -748,7 +762,7 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
     if (_numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
-        modeArg.value = _forceDualIq ? "dual_iq" : "auto";
+        modeArg.value = _forceDualIq.load() ? "dual_iq" : "auto";
         modeArg.name = "VGA Output Mapping";
         modeArg.description = "Direct-RF on single pin (auto) or quadrature baseband I/Q pair (dual_iq)";
         modeArg.type = SoapySDR::ArgInfo::STRING;
@@ -758,7 +772,7 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
 
     SoapySDR::ArgInfo nyqArg;
     nyqArg.key = "nyquist_conjugate";
-    nyqArg.value = _autoNyquistConjugate ? "true" : "false";
+    nyqArg.value = _autoNyquistConjugate.load() ? "true" : "false";
     nyqArg.name = "Even Nyquist Q-Inversion";
     nyqArg.description = "Automatically conjugate Q in even Nyquist zones";
     nyqArg.type = SoapySDR::ArgInfo::BOOL;
@@ -770,7 +784,7 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
 void SoapyFL2K::writeSetting(const std::string& key, const std::string& value)
 {
     std::lock_guard<std::mutex> writeLock(_writeMutex);
-    _hasRuntimeSettings = true;
+    _hasRuntimeSettings.store(true, std::memory_order_release);
 
     if (key == "dac_rate") {
         const double dr = std::strtod(value.c_str(), nullptr);
@@ -788,7 +802,7 @@ void SoapyFL2K::writeSetting(const std::string& key, const std::string& value)
         }
     } else if (key == "auto_dac_rate") {
         const bool en = parseBoolSetting(value);
-        _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq && en);
+        _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq.load() && en);
         if (_autoDacRate.load()) {
             maybeApplyAutoDacRate(_chan[0].centerFreq.load());
         } else if (_hostSampleRate.load() <= MAX_DUC_HOST_RATE_HZ && _core) {
@@ -807,12 +821,13 @@ void SoapyFL2K::writeSetting(const std::string& key, const std::string& value)
             imode = InterpMode::Wideband4x;
         _interpMode.store(static_cast<int>(imode));
     } else if (key == "vga_mode" && _numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
-        _forceDualIq = (value == "dual_iq");
-        if (_forceDualIq)
+        const bool dual = (value == "dual_iq");
+        _forceDualIq.store(dual);
+        if (dual)
             _autoDacRate.store(false);
         updateChannelNco(0);
     } else if (key == "nyquist_conjugate") {
-        _autoNyquistConjugate = !(value == "false" || value == "0");
+        _autoNyquistConjugate.store(parseBoolSetting(value));
         for (size_t ch = 0; ch < _numTxChannels; ++ch) {
             updateChannelNco(ch);
         }
@@ -828,20 +843,13 @@ std::string SoapyFL2K::readSetting(const std::string& key) const
         return _autoDacRate.load() ? "true" : "false";
     }
     if (key == "interp_mode") {
-        const auto m = static_cast<InterpMode>(_interpMode.load());
-        if (m == InterpMode::Fast)
-            return "fast";
-        if (m == InterpMode::Wideband2x)
-            return "wideband_2x";
-        if (m == InterpMode::Wideband4x)
-            return "wideband_4x";
-        return "auto";
+        return interpModeToString(_interpMode.load(std::memory_order_relaxed));
     }
     if (key == "vga_mode") {
-        return _forceDualIq ? "dual_iq" : "auto";
+        return _forceDualIq.load() ? "dual_iq" : "auto";
     }
     if (key == "nyquist_conjugate") {
-        return _autoNyquistConjugate ? "true" : "false";
+        return _autoNyquistConjugate.load() ? "true" : "false";
     }
     return "";
 }
