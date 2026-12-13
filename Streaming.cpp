@@ -353,9 +353,21 @@ int SoapyFL2K::deactivateStream(SoapySDR::Stream* stream, const int, const long 
 
     std::lock_guard<std::mutex> writeLock(_writeMutex);
     std::lock_guard<std::mutex> lock(_instMutex);
+
+    const bool flushPartial = (_writeOffset > 0 && _writeOffset < FL2K_BUF_LEN && !_core->hasDeviceError());
     for (size_t p = 0; p < MAX_TX_CHANNELS; ++p) {
         if (_curSlot[p] >= 0) {
-            _core->returnUnusedPinBuffer(p, _curSlot[p]);
+            if (flushPartial) {
+                int8_t* buf = _core->pinBufferPtr(p, _curSlot[p]);
+                if (buf != nullptr) {
+                    std::memset(buf + _writeOffset, 0, FL2K_BUF_LEN - _writeOffset);
+                    _core->commitPinBuffer(p, _curSlot[p]);
+                } else {
+                    _core->returnUnusedPinBuffer(p, _curSlot[p]);
+                }
+            } else {
+                _core->returnUnusedPinBuffer(p, _curSlot[p]);
+            }
             _curSlot[p] = -1;
         }
     }
