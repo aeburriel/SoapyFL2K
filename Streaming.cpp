@@ -17,52 +17,11 @@
 
 namespace {
 
-constexpr size_t kCs16ChunkElems = 65536;
-
 inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
 {
     // Cap effective Q8 scale at 256 (48.0 dB full-scale) to prevent int16 SIMD wrap-around
     const int64_t combined = (static_cast<int64_t>(gainQ8) * static_cast<int64_t>(sincCompQ8)) >> 8;
     return static_cast<int32_t>(std::max<int64_t>(1LL, std::min<int64_t>(256LL, combined)));
-}
-
-#if defined(__AVX2__)
-__attribute__((target("avx2"))) inline void convertCs16ToCf32Avx2(const int16_t* __restrict src, float* __restrict dst, size_t numIqElems) noexcept
-{
-    const size_t totalScalars = numIqElems * 2; // Interleaved I, Q
-    const __m256 invScale = _mm256_set1_ps(1.0f / 32768.0f);
-    size_t i = 0;
-
-    for (; i + 16 <= totalScalars; i += 16) {
-        const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-        const __m128i lo16 = _mm256_castsi256_si128(v16);
-        const __m128i hi16 = _mm256_extracti128_si256(v16, 1);
-
-        const __m256 fLo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(lo16)), invScale);
-        const __m256 fHi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(hi16)), invScale);
-
-        _mm256_storeu_ps(dst + i, fLo);
-        _mm256_storeu_ps(dst + i + 8, fHi);
-    }
-
-    for (; i < totalScalars; ++i) {
-        dst[i] = static_cast<float>(src[i]) * (1.0f / 32768.0f);
-    }
-}
-#endif
-
-inline void convertCs16ToCf32(const int16_t* __restrict src, float* __restrict dst, size_t numIqElems) noexcept
-{
-#if defined(__AVX2__)
-    if (fl2k_dsp::cpuHasAvx2()) {
-        convertCs16ToCf32Avx2(src, dst, numIqElems);
-        return;
-    }
-#endif
-    const size_t totalScalars = numIqElems * 2;
-    for (size_t i = 0; i < totalScalars; ++i) {
-        dst[i] = static_cast<float>(src[i]) * (1.0f / 32768.0f);
-    }
 }
 
 } // namespace
@@ -179,7 +138,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
 
     if (format == SOAPY_SDR_CS16) {
         for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {
-            _cs16ToCf32Buf[ch].assign(kCs16ChunkElems * 2, 0.0f);
+            _cs16ToCf32Buf[ch].assign(fl2k_dsp::CS16_CHUNK_ELEMS * 2, 0.0f);
         }
     }
 
@@ -402,7 +361,7 @@ int SoapyFL2K::writeStream(
     const double dacFs = _core->getEffectiveDacRate();
     const bool isCS16 = (_streamFormat == SOAPY_SDR_CS16);
     const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32) || isCS16;
-    const size_t workElems = isCS16 ? std::min<size_t>(numElems, kCs16ChunkElems) : numElems;
+    const size_t workElems = isCS16 ? std::min<size_t>(numElems, fl2k_dsp::CS16_CHUNK_ELEMS) : numElems;
 
     const void* localBuffs[MAX_TX_CHANNELS] = { nullptr, nullptr, nullptr };
     const void* const* activeBuffs = buffs;
@@ -414,7 +373,7 @@ int SoapyFL2K::writeStream(
                     _cs16ToCf32Buf[bIdx].resize(workElems * 2);
                 }
                 float* dst = _cs16ToCf32Buf[bIdx].data();
-                convertCs16ToCf32(static_cast<const int16_t*>(buffs[bIdx]), dst, workElems);
+                fl2k_dsp::convertCs16ToCf32(static_cast<const int16_t*>(buffs[bIdx]), dst, workElems);
                 localBuffs[bIdx] = dst;
             }
         }

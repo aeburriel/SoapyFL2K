@@ -26,6 +26,8 @@
 
 namespace fl2k_dsp {
 
+inline constexpr size_t CS16_CHUNK_ELEMS = 65536;
+
 static inline int8_t clampS8(int32_t v) noexcept
 {
     if (v > 127)

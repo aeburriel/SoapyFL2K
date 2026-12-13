@@ -168,7 +168,6 @@ private:
     mutable std::mutex _writeMutex;
     std::atomic<double> _hostSampleRate { 2000000.0 };
     std::atomic<double> _dacTargetRate { 150000000.0 };
-    static constexpr size_t CS16_CHUNK_ELEMS = 65536;
     std::array<std::vector<float>, MAX_TX_CHANNELS> _cs16ToCf32Buf;
     std::array<ChannelState, MAX_TX_CHANNELS> _chan;
 
