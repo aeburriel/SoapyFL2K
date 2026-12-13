@@ -11,14 +11,15 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
 - **3 Independent Transmitters on a Single Dongle (`Fl2kSharedCore`):**
   - **Asynchronous Virtual Devices (default, SDRangel-ready):** Enumerates each physical FL2000 adapter as three independent SoapySDR TX devices (`[VGA_R (Red / RGB)]`, `[VGA_G (Green / I+Q)]`, `[VGA_B (Blue / Q+I)]`) backed by a reference-counted shared USB DMA engine. You can open three independent TX tabs (`T1`, `T2`, `T3`) in **SDRangel** and start/stop or retune each channel asynchronously without interrupting the other two.
   - **Synchronous 3-Channel Mode (`channels=3`):** Exposes all 3 DACs in a single 3-channel SoapySDR stream for phase-coherent multi-channel transmission in Python or GNU Radio.
+- **Resilient DMA Ring, `PREBUFFER` / `DRAINING` & Partial Flush:** Per-pin ring buffers use `PREBUFFER` (`PREFILL_BLOCKS`) before consuming USB buffers, bounded `DRAINING` on stop, partial tail buffer zero-padding and flush on stream deactivation, and keep-alive zero-output USB streaming across hot sample-rate changes.
 - **`osmo-fl2k`-Compatible VGA Pinout & Flexible Baseband `dual_iq`:**
   - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), or parallel 3-DAC drive (`VGA_RGB`).
   - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired for external quadrature I/Q mixers via `vga_mode=dual_iq` (leaving Red completely free for simultaneous Direct-RF transmission):
     - **`VGA_G` (`vchan=1`):** **`I -> Green`**, **`Q -> Blue`**
     - **`VGA_B` (`vchan=2`):** **`I -> Blue`**, **`Q -> Green`** (hardware-free I/Q swap without crossing cables)
-- **SIMD-Accelerated Digital Upconverter (DUC):** Runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial Numerically Controlled Oscillator (NCO) with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
+- **Stream Formats & SIMD-Accelerated DSP (`CS8`, `CS16`, `CF32`, `S8`, `F32`):** Supports `CS16` complex integer input converted via AVX2/scalar into normalized `CF32` scratch buffers without losing 16-bit resolution, alongside runtime-dispatched **AVX2** (x86_64, 8 samples/cycle) and **NEON** (ARM64, 4 samples/cycle) Q15 polynomial NCO kernels with >60 dB internal SNR—well above the 49.9 dB quantization floor of 8-bit DACs.
 - **Hybrid Polyphase Half-Band (`x2` / `x4`) + Fast-Path AVX2 Linear DUC:** Accepts lightweight host baseband sample rates (`250 kS/s` – `20 MS/s`) and automatically engages a zero-allocation, stateful 11-tap polyphase Half-Band FIR cascade (`x1` / `x2` / `x4`, > 56 dB stopband rejection) based on the active `Bandwidth` and `SampleRate` (`interp_mode`), followed by a single-segment vectorized AVX2 linear resampler up to `185 MS/s` DAC clock in both Direct-RF and `dual_iq` modes.
-- **Native High-Speed Direct Mode:** Supports direct 1:1 streaming above `20 MS/s` up to `185 MS/s` when `direct_sr=true` is enabled (and `250 kS/s` – `20 MS/s` in real waveform mode when `direct_sr=true`), with bounded inverse-`sinc` compensation (up to `+6.0 dB`) and `sinc` null/Nyquist boundary warnings.
+- **Master Clock API & Native High-Speed Direct Mode:** Exposes `setMasterClockRate()`, `getMasterClockRate()`, `getMasterClockRates()`, and `listSampleRates()`, and supports direct 1:1 streaming above `20 MS/s` up to `185 MS/s` when `direct_sr=true` is enabled (and `250 kS/s` – `20 MS/s` in real waveform mode when `direct_sr=true`), with bounded inverse-`sinc` compensation (up to `+6.0 dB`) and `sinc` null/Nyquist boundary warnings.
 - **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate`:** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and optionally tunes the FL2000 PLL (`128–165 MS/s`) via `auto_dac_rate` to keep carriers centered near `fs / 4` away from `sinc` nulls.
 
 ---
@@ -135,7 +136,7 @@ sdrangel --soapy
 
 ### 2. Multi-Channel Python Example (Synchronous 3-Channel VLF + HF + VHF)
 
-Pass `channels=3` in the device arguments to drive Red, Green, and Blue synchronously from a single multi-channel SoapySDR stream:
+Pass `channels=3` in the device arguments to drive Red, Green, and Blue synchronously from a single multi-channel SoapySDR stream (`SOAPY_SDR_CS8`, `SOAPY_SDR_CS16`, or `SOAPY_SDR_CF32` are supported for complex streams):
 
 ```python
 import numpy as np
@@ -178,7 +179,7 @@ import SoapySDR
 from SoapySDR import SOAPY_SDR_TX, SOAPY_SDR_S8
 
 fs = 100e6
-sdr = SoapySDR.Device({"driver": "fl2k", "channels": "3"})
+sdr = SoapySDR.Device({"driver": "fl2k", "channels": "3", "direct_sr": "true"})
 sdr.setSampleRate(SOAPY_SDR_TX, 0, fs)
 
 for ch in range(3):
