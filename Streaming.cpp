@@ -24,6 +24,24 @@ inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
     return static_cast<int32_t>(std::max<int64_t>(1LL, std::min<int64_t>(256LL, combined)));
 }
 
+inline void copyToRgbCompanionPins(
+    Fl2kSharedCore& core,
+    const std::array<int, SoapyFL2K::MAX_TX_CHANNELS>& curSlot,
+    size_t writeOffset,
+    const int8_t* src,
+    size_t count) noexcept
+{
+    if (src == nullptr || count == 0)
+        return;
+
+    for (size_t pin = 1; pin <= 2; ++pin) {
+        int8_t* base = core.pinBufferPtr(pin, curSlot[pin]);
+        if (base != nullptr && writeOffset + count <= FL2K_BUF_LEN) {
+            std::memcpy(base + writeOffset, src, count);
+        }
+    }
+}
+
 } // namespace
 
 std::vector<std::string> SoapyFL2K::getStreamFormats(const int direction, const size_t) const
@@ -98,12 +116,14 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
     // Apply stream kwargs ONLY when writeSetting() is not managing this instance
     // (prevents stale cached m_streamArgSettings in SDRangel profiles from overwriting live settings,
     // while keeping 100% compatibility with Python / C++ / GNU Radio scripts).
-    if (!_hasRuntimeSettings) {
+    if (!_hasRuntimeSettings.load(std::memory_order_acquire)) {
         if (args.count("vga_mode")) {
-            _forceDualIq = (args.at("vga_mode") == "dual_iq");
+            _forceDualIq.store(args.at("vga_mode") == "dual_iq", std::memory_order_release);
         }
         if (args.count("nyquist_conjugate")) {
-            _autoNyquistConjugate = !(args.at("nyquist_conjugate") == "false" || args.at("nyquist_conjugate") == "0");
+            _autoNyquistConjugate.store(
+                !(args.at("nyquist_conjugate") == "false" || args.at("nyquist_conjugate") == "0"),
+                std::memory_order_release);
         }
         if (args.count("dac_rate")) {
             const double dr = std::strtod(args.at("dac_rate").c_str(), nullptr);
@@ -113,7 +133,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         }
         if (args.count("auto_dac_rate")) {
             const bool en = parseBoolArg(args.at("auto_dac_rate"));
-            _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq && en);
+            _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq.load(std::memory_order_acquire) && en);
         }
         if (args.count("interp_mode")) {
             const std::string& m = args.at("interp_mode");
@@ -129,10 +149,11 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         }
     }
 
-    if (_forceDualIq && (!isComplex || _numTxChannels != 1 || (_basePin != 1 && _basePin != 2) || chans.size() != 1 || chans[0] != 0)) {
+    const bool dualIq = _forceDualIq.load(std::memory_order_acquire);
+    if (dualIq && (!isComplex || _numTxChannels != 1 || (_basePin != 1 && _basePin != 2) || chans.size() != 1 || chans[0] != 0)) {
         throw std::runtime_error("SoapyFL2K: vga_mode=dual_iq is only supported on virtual channels VGA_G (vchan=1) or VGA_B (vchan=2)");
     }
-    if (_forceDualIq || _numTxChannels != 1) {
+    if (dualIq || _numTxChannels != 1) {
         _autoDacRate.store(false);
     }
 
@@ -212,7 +233,7 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
 
     // Freeze pin topology and host sample rate for the lifetime of this active stream
     // to prevent mid-buffer PATH A/B switches and hot-reconfiguration race crashes
-    _streamDualIq = _isComplexFormat && _numTxChannels == 1 && (_basePin == 1 || _basePin == 2) && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq;
+    _streamDualIq = _isComplexFormat && _numTxChannels == 1 && (_basePin == 1 || _basePin == 2) && _activeChannels.size() == 1 && _activeChannels[0] == 0 && _forceDualIq.load(std::memory_order_acquire);
     _streamSelectedPin = _selectedPin.load();
     _streamHostSampleRate = std::max(250000.0, _hostSampleRate.load());
 
@@ -354,7 +375,7 @@ int SoapyFL2K::writeStream(
     std::lock_guard<std::mutex> writeLock(_writeMutex);
     if (!_streamActive.load(std::memory_order_acquire))
         return SOAPY_SDR_STREAM_ERROR;
-    if (_core->hasDeviceError())
+    if (_core->hasDeviceError() || !_core)
         return SOAPY_SDR_CORRUPTION;
 
     const double hostFs = _streamHostSampleRate;
@@ -447,7 +468,6 @@ int SoapyFL2K::writeStream(
         };
         std::array<PreparedInput, MAX_TX_CHANNELS> prep;
 
-        // Check max stages needed across active channels to size reusable scratch buffers once
         uint32_t maxStages = 0;
         for (size_t bIdx = 0; bIdx < _activeChannels.size(); ++bIdx) {
             if (activeBuffs[bIdx] == nullptr)
@@ -476,7 +496,6 @@ int SoapyFL2K::writeStream(
             const uint32_t stages = selectHalfBandStages(ch, hostFs, dacFs);
 
             if (stages != _chan[ch].activeHbStages) {
-                // Smooth on-the-fly transition when BW or interp_mode changes mid-stream
                 _chan[ch].activeHbStages = stages;
                 _chan[ch].interpPosQ32 = 0;
                 _chan[ch].hb1HistI.fill(0);
@@ -485,7 +504,6 @@ int SoapyFL2K::writeStream(
                 _chan[ch].hb2HistQ.fill(0);
             }
 
-            // Fold bounded sinc compensation into effective Q8 gain before Half-Band / linear stages
             const int32_t gainQ8 = combineGainAndSincQ8(
                 _chan[ch].gainScaleQ8.load(std::memory_order_relaxed),
                 _chan[ch].sincCompScaleQ8.load(std::memory_order_relaxed));
@@ -533,8 +551,13 @@ int SoapyFL2K::writeStream(
             bool anyZeroOut = false;
 
             if (useDualIq && prep[0].ptr != nullptr) {
-                int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
-                int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
+                int8_t* baseI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]);
+                int8_t* baseQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]);
+                if (baseI == nullptr || baseQ == nullptr)
+                    return SOAPY_SDR_STREAM_ERROR;
+
+                int8_t* dstI = baseI + _writeOffset;
+                int8_t* dstQ = baseQ + _writeOffset;
                 const int32_t gainQ8 = combineGainAndSincQ8(
                     _chan[0].gainScaleQ8.load(std::memory_order_relaxed),
                     _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
@@ -563,7 +586,11 @@ int SoapyFL2K::writeStream(
                         continue;
                     const size_t targetPin = frozenMapPin(logicalCh);
 
-                    int8_t* dst = _core->pinBufferPtr(targetPin, _curSlot[targetPin]) + _writeOffset;
+                    int8_t* base = _core->pinBufferPtr(targetPin, _curSlot[targetPin]);
+                    if (base == nullptr)
+                        return SOAPY_SDR_STREAM_ERROR;
+
+                    int8_t* dst = base + _writeOffset;
                     const uint32_t ncoStep = _chan[logicalCh].ncoStep.load();
                     const int32_t gainQ8 = combineGainAndSincQ8(
                         _chan[logicalCh].gainScaleQ8.load(std::memory_order_relaxed),
@@ -597,8 +624,7 @@ int SoapyFL2K::writeStream(
                     }
 
                     if (_numTxChannels == 1 && frozenSelPin == 3 && gen > 0) {
-                        std::memcpy(_core->pinBufferPtr(1, _curSlot[1]) + _writeOffset, dst, gen);
-                        std::memcpy(_core->pinBufferPtr(2, _curSlot[2]) + _writeOffset, dst, gen);
+                        copyToRgbCompanionPins(*_core, _curSlot, _writeOffset, dst, gen);
                     }
                 }
             }
@@ -626,8 +652,13 @@ int SoapyFL2K::writeStream(
         const size_t chunk = std::min(space, workElems - consumed);
 
         if (useDualIq && activeBuffs[0] != nullptr) {
-            int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
-            int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
+            int8_t* baseI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]);
+            int8_t* baseQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]);
+            if (baseI == nullptr || baseQ == nullptr)
+                return (consumed > 0) ? static_cast<int>(consumed) : SOAPY_SDR_STREAM_ERROR;
+
+            int8_t* dstI = baseI + _writeOffset;
+            int8_t* dstQ = baseQ + _writeOffset;
             const int32_t gainQ8 = combineGainAndSincQ8(
                 _chan[0].gainScaleQ8.load(std::memory_order_relaxed),
                 _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
@@ -659,7 +690,11 @@ int SoapyFL2K::writeStream(
                 const size_t logicalCh = _activeChannels[bIdx];
                 const size_t targetPin = frozenMapPin(logicalCh);
 
-                int8_t* dst = _core->pinBufferPtr(targetPin, _curSlot[targetPin]) + _writeOffset;
+                int8_t* base = _core->pinBufferPtr(targetPin, _curSlot[targetPin]);
+                if (base == nullptr)
+                    return (consumed > 0) ? static_cast<int>(consumed) : SOAPY_SDR_STREAM_ERROR;
+
+                int8_t* dst = base + _writeOffset;
                 const uint32_t step = _chan[logicalCh].ncoStep.load();
                 const int32_t gainQ8 = combineGainAndSincQ8(
                     _chan[logicalCh].gainScaleQ8.load(std::memory_order_relaxed),
@@ -689,8 +724,7 @@ int SoapyFL2K::writeStream(
                 _chan[logicalCh].ncoPhase = phase;
 
                 if (_numTxChannels == 1 && frozenSelPin == 3) {
-                    std::memcpy(_core->pinBufferPtr(1, _curSlot[1]) + _writeOffset, dst, chunk);
-                    std::memcpy(_core->pinBufferPtr(2, _curSlot[2]) + _writeOffset, dst, chunk);
+                    copyToRgbCompanionPins(*_core, _curSlot, _writeOffset, dst, chunk);
                 }
             }
         }
