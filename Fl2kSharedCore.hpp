@@ -31,6 +31,14 @@ class Fl2kSharedCore {
 public:
     static constexpr size_t NUM_PINS = 3; // 0 = Red, 1 = Green, 2 = Blue
     static constexpr size_t RING_BLOCKS = 8; // Per-pin elastic DMA ring
+    static constexpr size_t PREFILL_BLOCKS = 3; // Cushion before starting USB consumption
+
+    enum class PinState : uint8_t {
+        IDLE = 0,
+        PREBUFFER,
+        RUNNING,
+        DRAINING
+    };
 
     static std::shared_ptr<Fl2kSharedCore> acquire(uint32_t devIndex)
     {
@@ -52,23 +60,26 @@ public:
 
     ~Fl2kSharedCore()
     {
-        std::lock_guard<std::mutex> lock(_hwMutex);
-        _activePinMask.store(0);
+        {
+            std::lock_guard<std::mutex> lock(_hwMutex);
+            _activePinMask.store(0);
+            _txRunning.store(false);
 
-        for (auto& ring : _rings) {
-            std::lock_guard<std::mutex> rLock(ring.mtx);
-            ring.active = false;
-            ring.readyQueue.clear();
-            ring.cond.notify_all();
-        }
-        _statusCond.notify_all();
+            for (auto& ring : _rings) {
+                std::lock_guard<std::mutex> rLock(ring.mtx);
+                ring.state = PinState::IDLE;
+                ring.abortWait = true;
+                ring.inFlightSlot = -1;
+                ring.readyQueue.clear();
+                ring.cond.notify_all();
+            }
+            _statusCond.notify_all();
 
-        if (_txRunning.exchange(false) && _dev != nullptr) {
-            fl2k_stop_tx(_dev);
-        }
-        if (_dev != nullptr) {
-            fl2k_close(_dev);
-            _dev = nullptr;
+            if (_dev != nullptr) {
+                fl2k_stop_tx(_dev);
+                fl2k_close(_dev);
+                _dev = nullptr;
+            }
         }
     }
 
@@ -129,7 +140,7 @@ public:
             if (pinMask & (1u << p)) {
                 auto& ring = _rings[p];
                 std::lock_guard<std::mutex> rLock(ring.mtx);
-                ring.active = false;
+                ring.abortWait = true;
                 ring.cond.notify_all();
             }
         }
@@ -222,22 +233,46 @@ public:
         return 0;
     }
 
-    void stopPins(uint8_t pinMask)
+    void stopPins(uint8_t pinMask, bool drain = true)
     {
         if (pinMask == 0)
             return;
 
-        std::lock_guard<std::mutex> hwLock(_hwMutex);
+        if (drain && _txRunning.load() && !_deviceError.load()) {
+            const double dacFs = std::max(1e6, _actualDacRate.load());
+            const long maxDrainMs = std::min<long>(
+                250,
+                static_cast<long>((static_cast<double>(RING_BLOCKS * FL2K_BUF_LEN) * 1500.0) / dacFs) + 40);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxDrainMs);
 
+            for (size_t p = 0; p < NUM_PINS; ++p) {
+                if (!(pinMask & (1u << p)))
+                    continue;
+                auto& ring = _rings[p];
+                std::unique_lock<std::mutex> rLock(ring.mtx);
+                ring.abortWait = true;
+                if (!ring.readyQueue.empty() && (ring.state == PinState::PREBUFFER || ring.state == PinState::RUNNING)) {
+                    ring.state = PinState::DRAINING;
+                    ring.cond.wait_until(rLock, deadline, [&]() {
+                        return ring.state == PinState::IDLE || _deviceError.load() || !_txRunning.load();
+                    });
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> hwLock(_hwMutex);
         _activePinMask.fetch_and(static_cast<uint8_t>(~pinMask));
 
         for (size_t p = 0; p < NUM_PINS; ++p) {
             if (pinMask & (1u << p)) {
                 auto& ring = _rings[p];
                 std::lock_guard<std::mutex> rLock(ring.mtx);
-                ring.active = false;
-                ring.primed = false;
-                ring.readyQueue.clear();
+                ring.state = PinState::IDLE;
+                ring.abortWait = true;
+                while (!ring.readyQueue.empty()) {
+                    ring.freeQueue.push_back(ring.readyQueue.front());
+                    ring.readyQueue.pop_front();
+                }
                 ring.cond.notify_all();
             }
         }
@@ -261,11 +296,14 @@ public:
         const bool ok = ring.cond.wait_for(
             lock,
             std::chrono::microseconds(safeTimeoutUs),
-            [&]() { return !ring.freeQueue.empty() || !ring.active || _deviceError.load(); });
+            [&]() {
+                const bool accepting = (ring.state == PinState::PREBUFFER || ring.state == PinState::RUNNING) && !ring.abortWait;
+                return !ring.freeQueue.empty() || !accepting || _deviceError.load();
+            });
 
         if (_deviceError.load())
             return -2;
-        if (!ring.active || !_txRunning.load())
+        if (ring.abortWait || (ring.state != PinState::PREBUFFER && ring.state != PinState::RUNNING) || !_txRunning.load())
             return -1;
         if (!ok)
             return -3; // Timeout
@@ -294,12 +332,16 @@ public:
         auto& ring = _rings[pin];
         std::lock_guard<std::mutex> lock(ring.mtx);
         const size_t slotIdx = static_cast<size_t>(slot);
-        if (ring.active && !_deviceError.load()) {
+        const bool accepting = (ring.state == PinState::PREBUFFER || ring.state == PinState::RUNNING) && !ring.abortWait;
+
+        if (accepting && !_deviceError.load()) {
             ring.readyQueue.push_back(slotIdx);
-            ring.primed = true;
+            if (ring.state == PinState::PREBUFFER && ring.readyQueue.size() >= PREFILL_BLOCKS) {
+                ring.state = PinState::RUNNING;
+            }
         } else {
             ring.freeQueue.push_back(slotIdx);
-            ring.cond.notify_one();
+            ring.cond.notify_all();
         }
     }
 
@@ -367,8 +409,8 @@ private:
         std::deque<size_t> freeQueue;
         std::deque<size_t> readyQueue;
         int inFlightSlot = -1;
-        bool active = false;
-        bool primed = false;
+        PinState state = PinState::IDLE;
+        bool abortWait = false;
         std::atomic<uint32_t> underflows { 0 };
 
         PinRing()
@@ -405,8 +447,8 @@ private:
         if (!activeState) {
             ring.inFlightSlot = -1;
         }
-        ring.active = activeState;
-        ring.primed = false;
+        ring.state = activeState ? PinState::PREBUFFER : PinState::IDLE;
+        ring.abortWait = !activeState;
         ring.underflows.store(0, std::memory_order_relaxed);
         ring.cond.notify_all();
     }
@@ -458,17 +500,29 @@ private:
             if (ring.inFlightSlot >= 0) {
                 ring.freeQueue.push_back(static_cast<size_t>(ring.inFlightSlot));
                 ring.inFlightSlot = -1;
-                ring.cond.notify_one();
+                ring.cond.notify_all();
             }
 
-            if (ring.active && !ring.readyQueue.empty()) {
+            if (ring.state == PinState::PREBUFFER && ring.readyQueue.size() >= PREFILL_BLOCKS) {
+                ring.state = PinState::RUNNING;
+            }
+
+            if ((ring.state == PinState::RUNNING || ring.state == PinState::DRAINING) && !ring.readyQueue.empty()) {
                 const size_t next = ring.readyQueue.front();
                 ring.readyQueue.pop_front();
                 ring.inFlightSlot = static_cast<int>(next);
                 outPtrs[p] = reinterpret_cast<char*>(ring.blocks[next].data());
+
+                if (ring.state == PinState::DRAINING && ring.readyQueue.empty()) {
+                    ring.state = PinState::IDLE;
+                    ring.cond.notify_all();
+                }
             } else {
                 outPtrs[p] = reinterpret_cast<char*>(_zeroBuf.data());
-                if (ring.active && ring.primed) {
+                if (ring.state == PinState::DRAINING) {
+                    ring.state = PinState::IDLE;
+                    ring.cond.notify_all();
+                } else if (ring.state == PinState::RUNNING) {
                     ring.underflows.fetch_add(1, std::memory_order_relaxed);
                     anyUnderflow = true;
                 }
