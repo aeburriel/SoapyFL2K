@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 // Physical & virtual antenna routing names:
@@ -954,6 +955,155 @@ std::string SoapyFL2K::readSetting(const std::string& key) const
     }
     if (key == "rf_drive_db") {
         return std::to_string(_rfDriveDb.load(std::memory_order_relaxed));
+    }
+    return "";
+}
+
+// Sensors API (Global Device & Per-Channel TX Telemetry)
+
+std::vector<std::string> SoapyFL2K::listSensors(void) const
+{
+    return {
+        "dac_clock_mhz",
+        "dac_effective_mhz",
+        "usb_callbacks",
+        "usb_underflows",
+        "device_health"
+    };
+}
+
+SoapySDR::ArgInfo SoapyFL2K::getSensorInfo(const std::string& key) const
+{
+    SoapySDR::ArgInfo info;
+    info.key = key;
+
+    if (key == "dac_clock_mhz") {
+        info.name = "Physical DAC Clock";
+        info.description = "Actual FL2000 PLL sampling frequency";
+        info.units = "MHz";
+        info.type = SoapySDR::ArgInfo::FLOAT;
+    } else if (key == "dac_effective_mhz") {
+        info.name = "Effective PPM-Corrected DAC Clock";
+        info.description = "Effective DAC clock after applying LO PPM frequency correction";
+        info.units = "MHz";
+        info.type = SoapySDR::ArgInfo::FLOAT;
+    } else if (key == "usb_callbacks") {
+        info.name = "USB DMA Callbacks";
+        info.description = "Cumulative count of completed libosmo-fl2k USB bulk callbacks";
+        info.type = SoapySDR::ArgInfo::INT;
+    } else if (key == "usb_underflows") {
+        info.name = "USB Ring Underflows";
+        info.description = "Cumulative count of TX ring-buffer underflows across active pins";
+        info.type = SoapySDR::ArgInfo::INT;
+    } else if (key == "device_health") {
+        info.name = "USB Device Health";
+        info.description = "True when FL2000 USB bulk streaming engine has no hardware errors";
+        info.type = SoapySDR::ArgInfo::BOOL;
+    }
+
+    info.value = readSensor(key);
+    return info;
+}
+
+std::string SoapyFL2K::readSensor(const std::string& key) const
+{
+    char buf[64];
+
+    if (key == "dac_clock_mhz") {
+        const double mhz = _core ? (_core->getActualDacRate() / 1e6) : (_dacTargetRate.load() / 1e6);
+        std::snprintf(buf, sizeof(buf), "%.6f", mhz);
+        return buf;
+    }
+    if (key == "dac_effective_mhz") {
+        const double mhz = _core ? (_core->getEffectiveDacRate() / 1e6) : (_dacTargetRate.load() / 1e6);
+        std::snprintf(buf, sizeof(buf), "%.6f", mhz);
+        return buf;
+    }
+    if (key == "usb_callbacks") {
+        const uint64_t cb = _core ? _core->callbackCount() : 0ULL;
+        return std::to_string(cb);
+    }
+    if (key == "usb_underflows") {
+        const uint64_t uf = _core ? _core->totalUnderflows() : 0ULL;
+        return std::to_string(uf);
+    }
+    if (key == "device_health") {
+        const bool healthy = (_core != nullptr) && !_core->hasDeviceError();
+        return healthy ? "true" : "false";
+    }
+    return "";
+}
+
+std::vector<std::string> SoapyFL2K::listSensors(const int direction, const size_t channel) const
+{
+    if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
+        return {
+            "nyquist_zone",
+            "nco_alias_mhz",
+            "sinc_loss_db",
+            "spectral_inversion"
+        };
+    }
+    return { };
+}
+
+SoapySDR::ArgInfo SoapyFL2K::getSensorInfo(const int direction, const size_t channel, const std::string& key) const
+{
+    SoapySDR::ArgInfo info;
+    info.key = key;
+
+    if (direction != SOAPY_SDR_TX || channel >= _numTxChannels) {
+        return info;
+    }
+
+    if (key == "nyquist_zone") {
+        info.name = "Active Nyquist Zone";
+        info.description = "Nyquist zone index (1 = fundamental DC..fs/2, >=2 = harmonic alias)";
+        info.type = SoapySDR::ArgInfo::INT;
+    } else if (key == "nco_alias_mhz") {
+        info.name = "Folded NCO Carrier";
+        info.description = "Synthesized 1st-Nyquist digital NCO carrier frequency";
+        info.units = "MHz";
+        info.type = SoapySDR::ArgInfo::FLOAT;
+    } else if (key == "sinc_loss_db") {
+        info.name = "ZOH Sinc Roll-Off";
+        info.description = "Zero-order-hold DAC sinc envelope attenuation at target RF frequency";
+        info.units = "dB";
+        info.type = SoapySDR::ArgInfo::FLOAT;
+    } else if (key == "spectral_inversion") {
+        info.name = "Even-Zone Q Conjugation";
+        info.description = "True when Q branch is conjugated to compensate even Nyquist zone inversion";
+        info.type = SoapySDR::ArgInfo::BOOL;
+    }
+
+    info.value = readSensor(direction, channel, key);
+    return info;
+}
+
+std::string SoapyFL2K::readSensor(const int direction, const size_t channel, const std::string& key) const
+{
+    if (direction != SOAPY_SDR_TX || channel >= _numTxChannels) {
+        return "";
+    }
+
+    char buf[64];
+
+    if (key == "nyquist_zone") {
+        return std::to_string(_chan[channel].nyquistZone.load(std::memory_order_relaxed));
+    }
+    if (key == "nco_alias_mhz") {
+        const double fs = _core ? _core->getEffectiveDacRate() : _dacTargetRate.load();
+        const uint32_t step = _chan[channel].ncoStep.load(std::memory_order_relaxed);
+        const double aliasMhz = ((static_cast<double>(step) / 4294967296.0) * fs) / 1e6;
+        std::snprintf(buf, sizeof(buf), "%.6f", aliasMhz);
+        return buf;
+    }
+    if (key == "sinc_loss_db") {
+        std::snprintf(buf, sizeof(buf), "%.2f", _chan[channel].sincLossDb.load(std::memory_order_relaxed));
+        return buf;
+    }
+    if (key == "spectral_inversion") {
+        return _chan[channel].invertQ.load(std::memory_order_relaxed) ? "true" : "false";
     }
     return "";
 }

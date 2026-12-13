@@ -114,6 +114,15 @@ public:
     double getMasterClockRate(void) const override;
     SoapySDR::RangeList getMasterClockRates(void) const override;
 
+    // Sensors API
+    std::vector<std::string> listSensors(void) const override;
+    SoapySDR::ArgInfo getSensorInfo(const std::string& key) const override;
+    std::string readSensor(const std::string& key) const override;
+
+    std::vector<std::string> listSensors(const int direction, const size_t channel) const override;
+    SoapySDR::ArgInfo getSensorInfo(const int direction, const size_t channel, const std::string& key) const override;
+    std::string readSensor(const int direction, const size_t channel, const std::string& key) const override;
+
     // Runtime Settings API (live controls in SDRangel / SoapySDR)
     SoapySDR::ArgInfoList getSettingInfo(void) const override;
     void writeSetting(const std::string& key, const std::string& value) override;

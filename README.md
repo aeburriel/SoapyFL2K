@@ -22,6 +22,7 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
 - **Master Clock API & Native High-Speed Direct Mode:** Exposes `setMasterClockRate()`, `getMasterClockRate()`, `getMasterClockRates()`, and `listSampleRates()`, and supports direct 1:1 streaming above `20 MS/s` up to `185 MS/s` when `direct_sr=true` is enabled (and `250 kS/s` – `20 MS/s` in real waveform mode when `direct_sr=true`), with bounded inverse-`sinc` compensation (up to `+6.0 dB`) and `sinc` null/Nyquist boundary warnings.
 - **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate` (Enabled by Default on Single-Channel):** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and enables `auto_dac_rate` by default on single-channel virtual devices using hardware-verified PLL steps (`120–158 MS/s`) to avoid `sinc` nulls without risking `>= 160 MS/s` PLL unlock stalls.
 - **Configurable RF Drive & Soft-Clipper (`rf_drive_db`, `soft_clip`):** Adds up to `+12.0 dB` of pre-quantization drive boost and an optional cubic Q15 soft-clipper (`soft_clip=true`) to increase average power on variable-envelope signals (SSB, AM, wideband bursts) while reducing hard-clipping splatter.
+- **Live SoapySDR Telemetry Sensors (`readSensor`):** Exposes lock-free global device sensors (`dac_clock_mhz`, `dac_effective_mhz`, `usb_callbacks`, `usb_underflows`, `device_health`) and per-channel TX RF sensors (`nyquist_zone`, `nco_alias_mhz`, `sinc_loss_db`, `spectral_inversion`) for real-time monitoring in `SoapySDRUtil --probe`, SDRangel, Pothos, and Python.
 
 ---
 
@@ -239,6 +240,24 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `nyquist_conjugate` | Setting / Arg | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 
 > **Tip — Bandwidth-Driven Reconstruction Filtering (`interp_mode=auto`):** Setting an explicit baseband `Bandwidth` in SDRangel, GNU Radio, or via `setBandwidth()` dynamically controls the digital anti-imaging cascade when `SR <= 20 MS/s`: narrowband signals (`BW <= 18%` of `SR`) run on the ultra-low-CPU **Linear Fast-Path AVX2** engine, medium-wide signals (`BW > 18%` of `SR` or `SR <= 650 kS/s`) engage **11-tap Half-Band `2x`**, and wideband signals (`BW > 35%` of `SR` or `SR <= 350 kS/s`) engage the **cascaded Half-Band `4x`** stage to flatten `sinc^2` passband droop and push close-in sampling images below `-56 dBc`.
+
+---
+
+## Live Telemetry Sensors Reference
+
+Query global sensors via `sdr.readSensor(key)` and per-channel TX sensors via `sdr.readSensor(SOAPY_SDR_TX, ch, key)` (also visible in `SoapySDRUtil --probe="driver=fl2k"`):
+
+| Sensor Key | Scope | Type / Units | Description |
+|---|---|---|---|
+| `dac_clock_mhz` | Global | `FLOAT` (`MHz`) | Actual physical FL2000 PLL DAC clock frequency |
+| `dac_effective_mhz` | Global | `FLOAT` (`MHz`) | Effective PPM-compensated DAC clock frequency |
+| `usb_callbacks` | Global | `INT` | Cumulative completed USB 3.0 bulk DMA callbacks |
+| `usb_underflows` | Global | `INT` | Non-destructive cumulative TX ring-buffer underflow counter |
+| `device_health` | Global | `BOOL` | `true` when USB streaming engine is healthy (`!hasDeviceError()`) |
+| `nyquist_zone` | TX Channel | `INT` | Active Nyquist zone (`1` = fundamental, `>= 2` = harmonic alias) |
+| `nco_alias_mhz` | TX Channel | `FLOAT` (`MHz`) | Folded 1st-Nyquist digital NCO carrier frequency (`0` to `dac_rate / 2`) |
+| `sinc_loss_db` | TX Channel | `FLOAT` (`dB`) | Theoretical zero-order-hold `sinc` attenuation at target RF frequency |
+| `spectral_inversion` | TX Channel | `BOOL` | `true` when `Q` is conjugated to compensate even Nyquist zone inversion |
 
 ---
 

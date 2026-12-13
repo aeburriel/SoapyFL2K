@@ -197,6 +197,7 @@ public:
 
             _deviceError.store(false);
             _callbackCount.store(0);
+            _totalUnderflows.store(0, std::memory_order_relaxed);
             _txRunning.store(true);
 
             const uint32_t usbBufs = chooseSafeUsbBuffers();
@@ -389,6 +390,7 @@ public:
 
     bool hasDeviceError() const noexcept { return _deviceError.load(); }
     uint64_t callbackCount() const noexcept { return _callbackCount.load(); }
+    uint64_t totalUnderflows() const noexcept { return _totalUnderflows.load(std::memory_order_relaxed); }
     uint8_t activePinMask() const noexcept { return _activePinMask.load(); }
 
 private:
@@ -533,6 +535,7 @@ private:
                     ring.cond.notify_all();
                 } else if (ring.state == PinState::RUNNING) {
                     ring.underflows.fetch_add(1, std::memory_order_relaxed);
+                    _totalUnderflows.fetch_add(1, std::memory_order_relaxed);
                     anyUnderflow = true;
                 }
             }
@@ -559,6 +562,7 @@ private:
     std::atomic<bool> _txRunning { false };
     std::atomic<bool> _deviceError { false };
     std::atomic<uint64_t> _callbackCount { 0 };
+    std::atomic<uint64_t> _totalUnderflows { 0 };
 
     std::array<PinRing, NUM_PINS> _rings;
     std::mutex _statusMtx;
