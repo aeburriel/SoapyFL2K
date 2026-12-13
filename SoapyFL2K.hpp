@@ -204,6 +204,8 @@ private:
 
     std::atomic<int> _interpMode { static_cast<int>(InterpMode::Auto) };
     std::atomic<int> _quantMode { static_cast<int>(fl2k_dsp::QuantMode::TpdfDither) };
+    std::atomic<bool> _softClipEnabled { false };
+    std::atomic<double> _rfDriveDb { 0.0 };
     std::vector<int32_t> _hbScratchStage1;
     std::vector<int32_t> _hbScratchStage2;
 };

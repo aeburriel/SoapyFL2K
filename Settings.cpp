@@ -165,6 +165,17 @@ SoapyFL2K::SoapyFL2K(const SoapySDR::Kwargs& args)
         _quantMode.store(static_cast<int>(parseQuantMode(args.at("quant_mode"))), std::memory_order_release);
     }
 
+    if (args.count("soft_clip")) {
+        _softClipEnabled.store(parseBoolSetting(args.at("soft_clip")), std::memory_order_release);
+    }
+
+    if (args.count("rf_drive_db")) {
+        const double d = std::strtod(args.at("rf_drive_db").c_str(), nullptr);
+        if (std::isfinite(d)) {
+            _rfDriveDb.store(std::max(0.0, std::min(12.0, d)), std::memory_order_release);
+        }
+    }
+
     SoapySDR::logf(
         SOAPY_SDR_INFO,
         "SoapyFL2K instance ready (dev #%u, pin=%s, TX channels=%zu) - AVX2 SIMD: %s",
@@ -237,6 +248,8 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
             ? "halfband_4x+linear_avx2"
             : ((hbStages == 1) ? "halfband_2x+linear_avx2" : "linear_avx2");
         info["quantizer"] = quantModeToString(_quantMode.load(std::memory_order_relaxed));
+        info["soft_clip"] = _softClipEnabled.load(std::memory_order_relaxed) ? "true" : "false";
+        info["rf_drive_db"] = std::to_string(_rfDriveDb.load(std::memory_order_relaxed));
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
         info["dummy_rx"] = "true";
     }
@@ -808,6 +821,24 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
     };
     infos.push_back(quantArg);
 
+    SoapySDR::ArgInfo softClipArg;
+    softClipArg.key = "soft_clip";
+    softClipArg.value = _softClipEnabled.load(std::memory_order_relaxed) ? "true" : "false";
+    softClipArg.name = "Soft Clipper";
+    softClipArg.description = "Smooth high-PAPR peaks before 8-bit quantization to reduce splatter";
+    softClipArg.type = SoapySDR::ArgInfo::BOOL;
+    infos.push_back(softClipArg);
+
+    SoapySDR::ArgInfo driveArg;
+    driveArg.key = "rf_drive_db";
+    driveArg.value = std::to_string(_rfDriveDb.load(std::memory_order_relaxed));
+    driveArg.name = "RF Drive Boost (dB)";
+    driveArg.description = "Additional pre-quantization drive in dB (0.0 - 12.0 dB) for variable-envelope modes";
+    driveArg.type = SoapySDR::ArgInfo::FLOAT;
+    driveArg.units = "dB";
+    driveArg.range = SoapySDR::Range(0.0, 12.0, 0.5);
+    infos.push_back(driveArg);
+
     if (_numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
@@ -888,6 +919,13 @@ void SoapyFL2K::writeSetting(const std::string& key, const std::string& value)
             _chan[ch].quantState.err1Q = 0;
             _chan[ch].quantState.err2Q = 0;
         }
+    } else if (key == "soft_clip") {
+        _softClipEnabled.store(parseBoolSetting(value), std::memory_order_release);
+    } else if (key == "rf_drive_db") {
+        const double d = std::strtod(value.c_str(), nullptr);
+        if (std::isfinite(d)) {
+            _rfDriveDb.store(std::max(0.0, std::min(12.0, d)), std::memory_order_release);
+        }
     }
 }
 
@@ -910,6 +948,12 @@ std::string SoapyFL2K::readSetting(const std::string& key) const
     }
     if (key == "quant_mode") {
         return quantModeToString(_quantMode.load(std::memory_order_relaxed));
+    }
+    if (key == "soft_clip") {
+        return _softClipEnabled.load(std::memory_order_relaxed) ? "true" : "false";
+    }
+    if (key == "rf_drive_db") {
+        return std::to_string(_rfDriveDb.load(std::memory_order_relaxed));
     }
     return "";
 }

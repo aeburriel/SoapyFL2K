@@ -21,6 +21,7 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
 - **Hybrid Polyphase Half-Band (`x2` / `x4`) + Fast-Path AVX2 Linear DUC:** Accepts lightweight host baseband sample rates (`250 kS/s` – `20 MS/s`) and automatically engages a zero-allocation, stateful 11-tap polyphase Half-Band FIR cascade (`x1` / `x2` / `x4`, > 56 dB stopband rejection) based on the active `Bandwidth` and `SampleRate` (`interp_mode`), followed by a single-segment vectorized AVX2 linear resampler up to `185 MS/s` DAC clock in both Direct-RF and `dual_iq` modes.
 - **Master Clock API & Native High-Speed Direct Mode:** Exposes `setMasterClockRate()`, `getMasterClockRate()`, `getMasterClockRates()`, and `listSampleRates()`, and supports direct 1:1 streaming above `20 MS/s` up to `185 MS/s` when `direct_sr=true` is enabled (and `250 kS/s` – `20 MS/s` in real waveform mode when `direct_sr=true`), with bounded inverse-`sinc` compensation (up to `+6.0 dB`) and `sinc` null/Nyquist boundary warnings.
 - **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate` (Enabled by Default on Single-Channel):** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and enables `auto_dac_rate` by default on single-channel virtual devices using hardware-verified PLL steps (`120–158 MS/s`) to avoid `sinc` nulls without risking `>= 160 MS/s` PLL unlock stalls.
+- **Configurable RF Drive & Soft-Clipper (`rf_drive_db`, `soft_clip`):** Adds up to `+12.0 dB` of pre-quantization drive boost and an optional cubic Q15 soft-clipper (`soft_clip=true`) to increase average power on variable-envelope signals (SSB, AM, wideband bursts) while reducing hard-clipping splatter.
 
 ---
 
@@ -124,7 +125,7 @@ sdrangel --soapy
   - `SoapySDR ... FL2000 #0 [VGA_G (Green / I+Q)]`
   - `SoapySDR ... FL2000 #0 [VGA_B (Blue / Q+I)]`
 3. Set **SR** (baseband sample rate) on each tab within **`250000` – `20000000`** (`250 kS/s` – `20 MS/s`, default cap for stability; e.g., `1–3.26 MS/s` for typical modulations). Each tab can run at a different baseband rate and modulation (e.g., AM on Red, SSB on Green, WFM on Blue).
-4. Live device settings (`Physical DAC Clock (Hz)`, `Auto-Optimize DAC Clock`, `Resampler Filter Cascade`, `Even Nyquist Q-Inversion`, and `VGA Output Mapping` on `G`/`B`) are exposed directly in the device settings panel and apply immediately even while streaming. `Auto-Optimize DAC Clock` is enabled by default on single-channel devices; uncheck it if you want to pin a manual `dac_rate` (such as `150000000`).
+4. Live device settings (`Physical DAC Clock (Hz)`, `Auto-Optimize DAC Clock`, `Resampler Filter Cascade`, `8-Bit DAC Quantizer`, `Soft Clipper`, `RF Drive Boost (dB)`, `Even Nyquist Q-Inversion`, and `VGA Output Mapping` on `G`/`B`) are exposed directly in the device settings panel and apply immediately even while streaming. `Auto-Optimize DAC Clock` is enabled by default on single-channel devices; uncheck it if you want to pin a manual `dac_rate` (such as `150000000`). Set **8-Bit DAC Quantizer** to `Adaptive Noise Shaping` for maximum in-band SNR on weak signals, and enable **Soft Clipper** with a modest **RF Drive Boost (dB)** when transmitting high-PAPR modes such as SSB or AM.
 5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**. *(Note: `0 dB` represents `-48 dBFS` minimum output amplitude).*
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
 7. **Pin routing (`RF out`) and conflict protection:**
@@ -232,6 +233,8 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `auto_dac_rate` | Setting (single-ch) | `true` | Automatically select PLL clock (`120–158 MS/s`) on single-channel active streams to avoid `sinc` nulls up to `1.8 GHz` |
 | `interp_mode` | Setting / Arg | `auto` | Baseband DUC filter cascade for `SR <= 20 MS/s`: `auto` (adapts `x1` / `x2` / `x4` by `Bandwidth` & `SR`), `fast` (Linear Fast-Path AVX2 only), `wideband_2x` (Half-Band `2x` + Linear), or `wideband_4x` (cascaded Half-Band `4x` + Linear) |
 | `quant_mode` | Setting / Arg | `tpdf` | 8-bit DAC quantizer for `SR <= 20 MS/s`: `tpdf` (AVX2 Triangular PDF dither, spur-free floor), `noise_shaping` (adaptive NCO-tracked 1st/2nd-order error feedback for max in-band SNR), or `trunc` (raw 8-bit truncation) |
+| `soft_clip` | Setting / Arg | `false` | Enables cubic Q15 soft-clipping before 8-bit quantization to smooth peaks and reduce adjacent-channel splatter |
+| `rf_drive_db` | Setting / Arg | `0.0` | Additional pre-quantization drive gain in dB (`0.0` to `12.0 dB`) for boosting average power on high-PAPR signals |
 | `vga_mode` | Setting (`vchan=1,2`) | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green, Q -> Blue` on `VGA_G`; swapped `I -> Blue, Q -> Green` on `VGA_B`; leaves `Red` free) |
 | `nyquist_conjugate` | Setting / Arg | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 

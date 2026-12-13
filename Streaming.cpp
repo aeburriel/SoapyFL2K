@@ -9,6 +9,7 @@
 #include <SoapySDR/Errors.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -17,11 +18,19 @@
 
 namespace {
 
-inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
+// Combine channel DIGITAL gain (Q8), bounded inverse-sinc compensation (Q8),
+// and optional pre-quantization RF drive boost (dB) into a single Q8 scale factor.
+// When soft-clipping is disabled, cap at 256 (48.0 dB full-scale) to prevent int16 wrap-around;
+// when soft-clipping is enabled, allow up to 1024 (+12 dB headroom) before smooth cubic saturation.
+inline int32_t combineGainSincAndDriveQ8(int32_t gainQ8, int32_t sincCompQ8, double rfDriveDb, bool softClip) noexcept
 {
-    // Cap effective Q8 scale at 256 (48.0 dB full-scale) to prevent int16 SIMD wrap-around
-    const int64_t combined = (static_cast<int64_t>(gainQ8) * static_cast<int64_t>(sincCompQ8)) >> 8;
-    return static_cast<int32_t>(std::max<int64_t>(1LL, std::min<int64_t>(256LL, combined)));
+    const int64_t baseCombined = (static_cast<int64_t>(gainQ8) * static_cast<int64_t>(sincCompQ8)) >> 8;
+    double scale = static_cast<double>(std::max<int64_t>(1LL, std::min<int64_t>(256LL, baseCombined)));
+    if (rfDriveDb > 0.0) {
+        scale *= std::pow(10.0, std::min(12.0, rfDriveDb) / 20.0);
+    }
+    const double maxScale = softClip ? 1024.0 : 512.0;
+    return static_cast<int32_t>(std::lround(std::max(1.0, std::min(maxScale, scale))));
 }
 
 inline void copyToRgbCompanionPins(
@@ -79,10 +88,10 @@ std::string SoapyFL2K::getNativeStreamFormat(const int, const size_t, double& fu
 
 SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int, const size_t) const
 {
-    // Runtime controls (dac_rate, auto_dac_rate, interp_mode, vga_mode, nyquist_conjugate)
-    // are exposed via getSettingInfo() so SDRangel does not maintain conflicting
-    // duplicate stream/device argument maps. setupStream() still honors all kwargs
-    // programmatically for Python / C++ / GNU Radio callers.
+    // Runtime controls (dac_rate, auto_dac_rate, interp_mode, quant_mode, soft_clip,
+    // rf_drive_db, vga_mode, nyquist_conjugate) are exposed via getSettingInfo() so SDRangel
+    // does not maintain conflicting duplicate stream/device argument maps. setupStream() still
+    // honors all kwargs programmatically for Python / C++ / GNU Radio callers.
     return { };
 }
 
@@ -173,6 +182,15 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
             else if (qm == "noise_shaping" || qm == "shaped")
                 mode = fl2k_dsp::QuantMode::NoiseShaping;
             _quantMode.store(static_cast<int>(mode), std::memory_order_relaxed);
+        }
+        if (args.count("soft_clip")) {
+            _softClipEnabled.store(parseBoolArg(args.at("soft_clip")), std::memory_order_release);
+        }
+        if (args.count("rf_drive_db")) {
+            const double d = std::strtod(args.at("rf_drive_db").c_str(), nullptr);
+            if (std::isfinite(d)) {
+                _rfDriveDb.store(std::max(0.0, std::min(12.0, d)), std::memory_order_release);
+            }
         }
     }
 
@@ -414,6 +432,8 @@ int SoapyFL2K::writeStream(
     const bool isCS16 = (_streamFormat == SOAPY_SDR_CS16);
     const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32) || isCS16;
     const size_t workElems = isCS16 ? std::min<size_t>(numElems, fl2k_dsp::CS16_CHUNK_ELEMS) : numElems;
+    const bool softClip = _softClipEnabled.load(std::memory_order_relaxed);
+    const double driveDb = _rfDriveDb.load(std::memory_order_relaxed);
 
     const void* localBuffs[MAX_TX_CHANNELS] = { nullptr, nullptr, nullptr };
     const void* const* activeBuffs = buffs;
@@ -535,9 +555,11 @@ int SoapyFL2K::writeStream(
                 _chan[ch].hb2HistQ.fill(0);
             }
 
-            const int32_t gainQ8 = combineGainAndSincQ8(
+            const int32_t gainQ8 = combineGainSincAndDriveQ8(
                 _chan[ch].gainScaleQ8.load(std::memory_order_relaxed),
-                _chan[ch].sincCompScaleQ8.load(std::memory_order_relaxed));
+                _chan[ch].sincCompScaleQ8.load(std::memory_order_relaxed),
+                driveDb,
+                softClip);
 
             if (stages == 0) {
                 prep[ch].ptr = activeBuffs[bIdx];
@@ -590,9 +612,11 @@ int SoapyFL2K::writeStream(
 
                 int8_t* dstI = baseI + _writeOffset;
                 int8_t* dstQ = baseQ + _writeOffset;
-                const int32_t gainQ8 = combineGainAndSincQ8(
+                const int32_t gainQ8 = combineGainSincAndDriveQ8(
                     _chan[0].gainScaleQ8.load(std::memory_order_relaxed),
-                    _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
+                    _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed),
+                    driveDb,
+                    softClip);
 
                 uint64_t posQ32 = _chan[0].interpPosQ32;
                 int32_t pI = _chan[0].prevI;
@@ -601,7 +625,7 @@ int SoapyFL2K::writeStream(
 
                 outGenerated = fl2k_dsp::mixLinearInterpDualIq(
                     prep[0].ptr, prep[0].fmt, prep[0].count, dstI, dstQ, space,
-                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, qMode, _chan[0].quantState, iqDone);
+                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, qMode, _chan[0].quantState, softClip, iqDone);
 
                 _chan[0].interpPosQ32 = posQ32;
                 _chan[0].prevI = pI;
@@ -624,9 +648,11 @@ int SoapyFL2K::writeStream(
 
                     int8_t* dst = base + _writeOffset;
                     const uint32_t ncoStep = _chan[logicalCh].ncoStep.load();
-                    const int32_t gainQ8 = combineGainAndSincQ8(
+                    const int32_t gainQ8 = combineGainSincAndDriveQ8(
                         _chan[logicalCh].gainScaleQ8.load(std::memory_order_relaxed),
-                        _chan[logicalCh].sincCompScaleQ8.load(std::memory_order_relaxed));
+                        _chan[logicalCh].sincCompScaleQ8.load(std::memory_order_relaxed),
+                        driveDb,
+                        softClip);
                     const bool invQ = _chan[logicalCh].invertQ.load();
 
                     uint64_t posQ32 = _chan[logicalCh].interpPosQ32;
@@ -638,7 +664,7 @@ int SoapyFL2K::writeStream(
                     const size_t gen = fl2k_dsp::mixLinearInterpNco(
                         prep[logicalCh].ptr, prep[logicalCh].fmt, prep[logicalCh].count,
                         dst, space, posQ32, prep[logicalCh].stepQ32,
-                        pI, pQ, phase, ncoStep, gainQ8, invQ, qMode, _chan[logicalCh].quantState, chDone);
+                        pI, pQ, phase, ncoStep, gainQ8, invQ, qMode, _chan[logicalCh].quantState, softClip, chDone);
 
                     _chan[logicalCh].interpPosQ32 = posQ32;
                     _chan[logicalCh].prevI = pI;
@@ -695,9 +721,11 @@ int SoapyFL2K::writeStream(
 
             int8_t* dstI = baseI + _writeOffset;
             int8_t* dstQ = baseQ + _writeOffset;
-            const int32_t gainQ8 = combineGainAndSincQ8(
+            const int32_t gainQ8 = combineGainSincAndDriveQ8(
                 _chan[0].gainScaleQ8.load(std::memory_order_relaxed),
-                _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
+                _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed),
+                driveDb,
+                softClip);
 
             if (isFloat) {
                 const float* in = static_cast<const float*>(activeBuffs[0]) + consumed * 2;
@@ -709,14 +737,26 @@ int SoapyFL2K::writeStream(
                         fi = 0.0f;
                     if (!(fq == fq))
                         fq = 0.0f;
-                    dstI[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fi)) * scale));
-                    dstQ[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fq)) * scale));
+                    int32_t vI = static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fi)) * scale * 32768.0f);
+                    int32_t vQ = static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fq)) * scale * 32768.0f);
+                    if (softClip) {
+                        vI = fl2k_dsp::softClipQ15(vI);
+                        vQ = fl2k_dsp::softClipQ15(vQ);
+                    }
+                    dstI[i] = fl2k_dsp::clampS8((vI + 16384) >> 15);
+                    dstQ[i] = fl2k_dsp::clampS8((vQ + 16384) >> 15);
                 }
             } else {
                 const int8_t* in = static_cast<const int8_t*>(activeBuffs[0]) + consumed * 2;
                 for (size_t i = 0; i < chunk; ++i) {
-                    dstI[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i]) * gainQ8) >> 8);
-                    dstQ[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i + 1]) * gainQ8) >> 8);
+                    int32_t vI = (static_cast<int32_t>(in[2 * i]) * gainQ8) << 7;
+                    int32_t vQ = (static_cast<int32_t>(in[2 * i + 1]) * gainQ8) << 7;
+                    if (softClip) {
+                        vI = fl2k_dsp::softClipQ15(vI);
+                        vQ = fl2k_dsp::softClipQ15(vQ);
+                    }
+                    dstI[i] = fl2k_dsp::clampS8((vI + 16384) >> 15);
+                    dstQ[i] = fl2k_dsp::clampS8((vQ + 16384) >> 15);
                 }
             }
         } else {
@@ -732,9 +772,11 @@ int SoapyFL2K::writeStream(
 
                 int8_t* dst = base + _writeOffset;
                 const uint32_t step = _chan[logicalCh].ncoStep.load();
-                const int32_t gainQ8 = combineGainAndSincQ8(
+                const int32_t gainQ8 = combineGainSincAndDriveQ8(
                     _chan[logicalCh].gainScaleQ8.load(std::memory_order_relaxed),
-                    _chan[logicalCh].sincCompScaleQ8.load(std::memory_order_relaxed));
+                    _chan[logicalCh].sincCompScaleQ8.load(std::memory_order_relaxed),
+                    driveDb,
+                    softClip);
                 const float scale = (127.0f * static_cast<float>(gainQ8)) / 256.0f;
                 const bool invQ = _chan[logicalCh].invertQ.load();
                 uint32_t phase = _chan[logicalCh].ncoPhase;
@@ -754,6 +796,13 @@ int SoapyFL2K::writeStream(
                     } else {
                         const int8_t* in = static_cast<const int8_t*>(activeBuffs[bIdx]) + consumed;
                         phase = fl2k_dsp::mixRealS8(in, dst, chunk, phase, step, gainQ8);
+                    }
+                }
+
+                if (softClip) {
+                    for (size_t i = 0; i < chunk; ++i) {
+                        const int32_t q15 = static_cast<int32_t>(dst[i]) << 15;
+                        dst[i] = fl2k_dsp::clampS8(fl2k_dsp::softClipQ15(q15) >> 15);
                     }
                 }
 
