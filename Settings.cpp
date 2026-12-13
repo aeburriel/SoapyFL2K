@@ -44,17 +44,19 @@ double evalDacCandidateScoreDb(double rfHz, double fs, double pref) noexcept
     const double rem = std::max(0.0, rfHz - (std::floor(rfHz / fs) * fs));
     const double alias = even ? (fs - rem) : rem;
 
-    // Target sweet-spot around 0.28*fs (~42-44 MHz at 150-156 MS/s) for clean VGA analog
-    // response and wide margin away from both 0 Hz nulls and fs/2 Nyquist edges.
-    const double targetAlias = 0.28 * fs;
-    const double aliasErrNorm = std::abs(alias - targetAlias) / (0.22 * fs);
+    // Keep targetAlias = 0.25*fs as a gentle centering tie-breaker above 1 GHz so true
+    // ZOH sinc amplitude (sincDb) dominates without sacrificing peak RF power.
+    constexpr double kTargetAliasRatio = 0.25;
+    const double targetAlias = kTargetAliasRatio * fs;
+    const double aliasErrNorm = std::abs(alias - targetAlias) / (0.25 * fs);
 
     const double x = M_PI * rfHz / fs;
     const double sincVal = (x > 1e-9) ? std::abs(std::sin(x) / x) : 1.0;
     const double sincDb = (sincVal > 1e-6) ? (20.0 * std::log10(sincVal)) : -120.0;
 
-    const double prefTieBreakerDb = (std::abs(fs - pref) / 40000000.0) * 0.25;
-    return sincDb - (aliasErrNorm * 2.5) - prefTieBreakerDb;
+    const double aliasWeight = (rfHz >= 1000000000.0) ? 0.75 : 2.0;
+    const double prefTieBreakerDb = (std::abs(fs - pref) / 40000000.0) * 0.2;
+    return sincDb - (aliasErrNorm * aliasWeight) - prefTieBreakerDb;
 }
 
 } // namespace
