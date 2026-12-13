@@ -42,6 +42,24 @@ inline void copyToRgbCompanionPins(
     }
 }
 
+// Populate Green (pin 1) with the exact 180-degree inverted waveform (-src[i])
+// for push-pull differential balun / dipole drive (VGA_RG_DIFF, pin mode 4).
+inline void copyInvertedToGreenPin(
+    Fl2kSharedCore& core,
+    const std::array<int, SoapyFL2K::MAX_TX_CHANNELS>& curSlot,
+    size_t writeOffset,
+    const int8_t* src,
+    size_t count) noexcept
+{
+    if (src == nullptr || count == 0)
+        return;
+
+    int8_t* baseG = core.pinBufferPtr(1, curSlot[1]);
+    if (baseG != nullptr && writeOffset + count <= FL2K_BUF_LEN) {
+        fl2k_dsp::negateCopyInt8(src, baseG + writeOffset, count);
+    }
+}
+
 } // namespace
 
 std::vector<std::string> SoapyFL2K::getStreamFormats(const int direction, const size_t) const
@@ -241,7 +259,9 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     if (_streamDualIq) {
         mask = (1u << 1) | (1u << 2); // Green + Blue (I/Q pair)
     } else if (_numTxChannels == 1 && _streamSelectedPin == 3) {
-        mask = 0x07;
+        mask = 0x07; // Red + Green + Blue in-phase parallel
+    } else if (_numTxChannels == 1 && _streamSelectedPin == 4) {
+        mask = (1u << 0) | (1u << 1); // Red (+0 deg) + Green (-180 deg) push-pull; Blue remains free
     } else if (_numTxChannels == 1) {
         const size_t pin = (_streamSelectedPin >= 0 && _streamSelectedPin < 3)
             ? static_cast<size_t>(_streamSelectedPin)
@@ -623,8 +643,12 @@ int SoapyFL2K::writeStream(
                         anyZeroOut = true;
                     }
 
-                    if (_numTxChannels == 1 && frozenSelPin == 3 && gen > 0) {
-                        copyToRgbCompanionPins(*_core, _curSlot, _writeOffset, dst, gen);
+                    if (_numTxChannels == 1 && gen > 0) {
+                        if (frozenSelPin == 3) {
+                            copyToRgbCompanionPins(*_core, _curSlot, _writeOffset, dst, gen);
+                        } else if (frozenSelPin == 4) {
+                            copyInvertedToGreenPin(*_core, _curSlot, _writeOffset, dst, gen);
+                        }
                     }
                 }
             }
@@ -723,8 +747,12 @@ int SoapyFL2K::writeStream(
 
                 _chan[logicalCh].ncoPhase = phase;
 
-                if (_numTxChannels == 1 && frozenSelPin == 3) {
-                    copyToRgbCompanionPins(*_core, _curSlot, _writeOffset, dst, chunk);
+                if (_numTxChannels == 1) {
+                    if (frozenSelPin == 3) {
+                        copyToRgbCompanionPins(*_core, _curSlot, _writeOffset, dst, chunk);
+                    } else if (frozenSelPin == 4) {
+                        copyInvertedToGreenPin(*_core, _curSlot, _writeOffset, dst, chunk);
+                    }
                 }
             }
         }

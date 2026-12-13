@@ -12,8 +12,8 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
   - **Asynchronous Virtual Devices (default, SDRangel-ready):** Enumerates each physical FL2000 adapter as three independent SoapySDR TX devices (`[VGA_R (Red / RGB)]`, `[VGA_G (Green / I+Q)]`, `[VGA_B (Blue / Q+I)]`) backed by a reference-counted shared USB DMA engine. You can open three independent TX tabs (`T1`, `T2`, `T3`) in **SDRangel** and start/stop or retune each channel asynchronously without interrupting the other two.
   - **Synchronous 3-Channel Mode (`channels=3`):** Exposes all 3 DACs in a single 3-channel SoapySDR stream for phase-coherent multi-channel transmission in Python or GNU Radio.
 - **Resilient DMA Ring, `PREBUFFER` / `DRAINING` & Partial Flush:** Per-pin ring buffers use `PREBUFFER` (`PREFILL_BLOCKS`) before consuming USB buffers, bounded `DRAINING` on stop, partial tail buffer zero-padding and flush on stream deactivation, and keep-alive zero-output USB streaming across hot sample-rate changes.
-- **`osmo-fl2k`-Compatible VGA Pinout & Flexible Baseband `dual_iq`:**
-  - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), or parallel 3-DAC drive (`VGA_RGB`).
+- **`osmo-fl2k`-Compatible VGA Pinout, Push-Pull Differential RF & Flexible Baseband `dual_iq`:**
+  - **Pin 1 (Red):** Dedicated to classic Direct-RF output (100% wiring-compatible with `fl2k_fm`, `fl2k_file`, and `fl2k_tcp`), parallel 3-DAC in-phase drive (`VGA_RGB`), or **push-pull differential RF drive (`VGA_RG_DIFF`)** pairing `Red (+0°)` and `Green (-180°)` into an external balun/dipole (+6 dB theoretical voltage swing while leaving `Blue` free).
   - **Pin 2 (Green) + Pin 3 (Blue):** Used as independent RF channels 1 & 2, or paired for external quadrature I/Q mixers via `vga_mode=dual_iq` (leaving Red completely free for simultaneous Direct-RF transmission):
     - **`VGA_G` (`vchan=1`):** **`I -> Green`**, **`Q -> Blue`**
     - **`VGA_B` (`vchan=2`):** **`I -> Blue`**, **`Q -> Green`** (hardware-free I/Q swap without crossing cables)
@@ -30,9 +30,9 @@ The FL2000 is an unfiltered 8-bit video DAC with a native **75 Ohm** output impe
 
 | VGA Pin | Signal | Impedance | Default Role in SoapyFL2K |
 |---|---|---|---|
-| **Pin 1** (Pin 6 GND) | **Red** | 75 Ohm | Classic Direct-RF output (compatible with `fl2k_fm` / `fl2k_file`) / Virtual Ch 0 (`VGA_R` or `VGA_RGB`) |
-| **Pin 2** (Pin 7 GND) | **Green** | 75 Ohm | Independent RF Virtual Ch 1 / Baseband **I** on `VGA_G` or **Q** on `VGA_B` (`dual_iq` mode) |
-| **Pin 3** (Pin 8 GND) | **Blue** | 75 Ohm | Independent RF Virtual Ch 2 / Baseband **Q** on `VGA_G` or **I** on `VGA_B` (`dual_iq` mode) |
+| **Pin 1** (Pin 6 GND) | **Red** | 75 Ohm | Classic Direct-RF output (compatible with `fl2k_fm` / `fl2k_file`) / Virtual Ch 0 (`VGA_R`, `VGA_RGB`, or `+RF 0°` in `VGA_RG_DIFF`) |
+| **Pin 2** (Pin 7 GND) | **Green** | 75 Ohm | Independent RF Virtual Ch 1 / `-RF 180°` in `VGA_RG_DIFF` / Baseband **I** on `VGA_G` or **Q** on `VGA_B` (`dual_iq` mode) |
+| **Pin 3** (Pin 8 GND) | **Blue** | 75 Ohm | Independent RF Virtual Ch 2 (remains free in `VGA_RG_DIFF`) / Baseband **Q** on `VGA_G` or **I** on `VGA_B` (`dual_iq` mode) |
 
 > **Warning:** Because there is no internal reconstruction filter, the DAC simultaneously emits the fundamental signal and Nyquist alias images at `k * dac_rate +/- f_RF`. **Always** use an appropriate analog low-pass filter (for VLF/HF) or band-pass filter (for VHF) and proper attenuation/shielding before connecting an antenna or power amplifier. Comply with all local radio spectrum regulations.
 
@@ -128,7 +128,7 @@ sdrangel --soapy
 5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**. *(Note: `0 dB` represents `-48 dBFS` minimum output amplitude).*
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
 7. **Pin routing (`RF out`) and conflict protection:**
-  - `[VGA_R (Red / RGB)]` defaults to `VGA_R`, and also offers `VGA_RGB` (clones the signal across all 3 pins when Green and Blue are idle).
+  - `[VGA_R (Red / RGB)]` defaults to `VGA_R`, and also offers `VGA_RGB` (clones the signal in-phase across all 3 pins when Green and Blue are idle) and `VGA_RG_DIFF` (drives `Red` at `0°` and `Green` at `180°` for push-pull differential balun or dipole feed, doubling peak-to-peak RF swing while leaving `Blue` free).
   - `[VGA_G (Green / I+Q)]` and `[VGA_B (Blue / Q+I)]` default to Direct-RF on their respective physical DAC pins (`vga_mode=auto`).
   - Both `[VGA_G (Green / I+Q)]` (`vchan=1`) and `[VGA_B (Blue / Q+I)]` (`vchan=2`) expose `vga_mode=dual_iq`, claiming the physical Green + Blue pair (`0x06`) while leaving `[VGA_R (Red / RGB)]` (`0x01`) completely free for simultaneous Direct-RF transmission:
     - Selecting `vga_mode=dual_iq` on **`VGA_G`** routes **`I -> Green, Q -> Blue`**.

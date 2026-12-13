@@ -11,7 +11,10 @@
 #include <cmath>
 #include <cstdlib>
 
-static const char* kVgaChannelNames[4] = { "VGA_R", "VGA_G", "VGA_B", "VGA_RGB" };
+// Physical & virtual antenna routing names:
+// 0..2 = single DAC pins (R, G, B), 3 = parallel 3-DAC in-phase clone,
+// 4 = push-pull differential RF drive (Red = +RF 0 deg, Green = -RF 180 deg, Blue free).
+static const char* kVgaChannelNames[5] = { "VGA_R", "VGA_G", "VGA_B", "VGA_RGB", "VGA_RG_DIFF" };
 
 namespace {
 
@@ -194,7 +197,8 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
                 : "VGA_B (I) + VGA_G (Q)";
         } else {
             const int pin = (_numTxChannels == 1) ? _selectedPin.load() : static_cast<int>(channel);
-            info["vga_pin"] = kVgaChannelNames[pin];
+            const int safeIdx = (pin >= 0 && pin < 5) ? pin : 0;
+            info["vga_pin"] = kVgaChannelNames[safeIdx];
         }
         info["nyquist_zone"] = std::to_string(_chan[channel].nyquistZone.load());
         info["spectral_inversion_compensated"] = _chan[channel].invertQ.load() ? "true" : "false";
@@ -223,7 +227,7 @@ std::vector<std::string> SoapyFL2K::listAntennas(const int direction, const size
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
         if (_numTxChannels == 1) {
             if (_basePin == 0) {
-                return { "VGA_R", "VGA_RGB" };
+                return { "VGA_R", "VGA_RGB", "VGA_RG_DIFF" };
             }
             return { kVgaChannelNames[_basePin] };
         }
@@ -241,12 +245,16 @@ void SoapyFL2K::setAntenna(const int direction, const size_t channel, const std:
         return;
 
     if (_numTxChannels == 1) {
-        // Lock virtual channels G and B strictly to their own physical DAC pin
+        // Lock virtual channels G and B strictly to their own physical DAC pin.
+        // Primary Red virtual channel (basePin == 0) also supports 3-pin parallel (VGA_RGB)
+        // and 2-pin push-pull differential drive across Red(+) and Green(-) (VGA_RG_DIFF).
         if (_basePin == 0) {
             if (name == "VGA_R")
                 _selectedPin.store(0);
             else if (name == "VGA_RGB")
                 _selectedPin.store(3);
+            else if (name == "VGA_RG_DIFF")
+                _selectedPin.store(4);
         } else {
             _selectedPin.store(static_cast<int>(_basePin));
         }
@@ -257,7 +265,8 @@ std::string SoapyFL2K::getAntenna(const int direction, const size_t channel) con
 {
     if (direction == SOAPY_SDR_TX && channel < _numTxChannels) {
         if (_numTxChannels == 1) {
-            return kVgaChannelNames[_selectedPin.load()];
+            const int sel = _selectedPin.load();
+            return kVgaChannelNames[(sel >= 0 && sel < 5) ? sel : 0];
         }
         return kVgaChannelNames[channel];
     }

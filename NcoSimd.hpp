@@ -37,6 +37,35 @@ static inline int8_t clampS8(int32_t v) noexcept
     return static_cast<int8_t>(v);
 }
 
+// Fast symmetric int8 negation (dst[i] = -src[i]) for push-pull differential RF drive.
+// Safe against -128 two's-complement overflow because all SoapyFL2K kernels clamp to [-127, +127].
+static inline void negateCopyInt8Scalar(const int8_t* __restrict src, int8_t* __restrict dst, size_t count) noexcept
+{
+    for (size_t i = 0; i < count; ++i) {
+        const int8_t v = src[i];
+        dst[i] = (v == -128) ? static_cast<int8_t>(127) : static_cast<int8_t>(-v);
+    }
+}
+
+#ifdef FL2K_HAVE_X86_AVX2_TARGET
+__attribute__((target("avx2"))) static inline void negateCopyInt8Avx2(
+    const int8_t* __restrict src,
+    int8_t* __restrict dst,
+    size_t count) noexcept
+{
+    const __m256i vZero = _mm256_setzero_si256();
+    const __m256i vMin = _mm256_set1_epi8(-127);
+    size_t i = 0;
+    for (; i + 32 <= count; i += 32) {
+        const __m256i v = _mm256_max_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)), vMin);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_sub_epi8(vZero, v));
+    }
+    if (i < count) {
+        negateCopyInt8Scalar(src + i, dst + i, count - i);
+    }
+}
+#endif
+
 // Fast Q15 fixed-point approximation of sin(2*pi*phase/2^32) and cos(...).
 // Uses a 4th-order minimax-corrected parabola (max error < 0.0009, >60 dB SNR,
 // well above the 49.9 dB quantization floor of an 8-bit DAC).
@@ -462,6 +491,17 @@ inline bool cpuHasAvx2() noexcept
 #else
     return false;
 #endif
+}
+
+inline void negateCopyInt8(const int8_t* __restrict src, int8_t* __restrict dst, size_t count) noexcept
+{
+#ifdef FL2K_HAVE_X86_AVX2_TARGET
+    if (cpuHasAvx2()) {
+        negateCopyInt8Avx2(src, dst, count);
+        return;
+    }
+#endif
+    negateCopyInt8Scalar(src, dst, count);
 }
 
 inline uint32_t mixComplexCF32(
