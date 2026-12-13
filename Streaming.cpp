@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -81,66 +82,13 @@ std::string SoapyFL2K::getNativeStreamFormat(const int, const size_t, double& fu
     return SOAPY_SDR_CS8;
 }
 
-SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int direction, const size_t) const
+SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int, const size_t) const
 {
-    SoapySDR::ArgInfoList infos;
-    if (direction != SOAPY_SDR_TX)
-        return infos;
-
-    SoapySDR::ArgInfo dacArg;
-    dacArg.key = "dac_rate";
-    dacArg.value = "150000000";
-    dacArg.name = "Physical DAC Sample Rate (Hz)";
-    dacArg.description = "Shared FL2000 hardware clock used when input sample rate is up to 20 MS/s";
-    dacArg.type = SoapySDR::ArgInfo::FLOAT;
-    infos.push_back(dacArg);
-
-    if (_numTxChannels == 1) {
-        SoapySDR::ArgInfo autoDacArg;
-        autoDacArg.key = "auto_dac_rate";
-        autoDacArg.value = "false";
-        autoDacArg.name = "Auto-Optimize DAC Clock for UHF/VHF";
-        autoDacArg.description = "Automatically adjust PLL DAC clock (128-165 MS/s) when single-channel active to avoid Nyquist nulls up to 1.8 GHz";
-        autoDacArg.type = SoapySDR::ArgInfo::BOOL;
-        infos.push_back(autoDacArg);
-    }
-
-    SoapySDR::ArgInfo interpArg;
-    interpArg.key = "interp_mode";
-    interpArg.value = "auto";
-    interpArg.name = "Resampler Filter Cascade";
-    interpArg.description = "Hybrid polyphase Half-Band (x2/x4) + AVX2 Linear DUC mode (auto adapts to Bandwidth / SampleRate)";
-    interpArg.type = SoapySDR::ArgInfo::STRING;
-    interpArg.options = { "auto", "fast", "wideband_2x", "wideband_4x" };
-    interpArg.optionNames = {
-        "Auto (Adapt x1/x2/x4 by Bandwidth & SR)",
-        "Fast (Linear Fast-Path AVX2 only)",
-        "Wideband 2x (Half-Band 2x + Linear AVX2)",
-        "Wideband 4x (Half-Band 4x Cascade + Linear AVX2)"
-    };
-    infos.push_back(interpArg);
-
-    if (_numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
-        SoapySDR::ArgInfo modeArg;
-        modeArg.key = "vga_mode";
-        modeArg.value = "auto";
-        modeArg.name = "VGA Output Mapping Mode";
-        modeArg.description = (_basePin == 1)
-            ? "auto (Direct-RF on Green) or dual_iq (baseband I->Green, Q->Blue)"
-            : "auto (Direct-RF on Blue) or dual_iq (baseband I->Blue, Q->Green)";
-        modeArg.type = SoapySDR::ArgInfo::STRING;
-        modeArg.options = { "auto", "dual_iq" };
-        infos.push_back(modeArg);
-    }
-
-    SoapySDR::ArgInfo nyqArg;
-    nyqArg.key = "nyquist_conjugate";
-    nyqArg.value = "true";
-    nyqArg.name = "Even Nyquist Zone Spectral Inversion Compensation";
-    nyqArg.description = "Automatically conjugate Q in even Nyquist zones to preserve sideband orientation";
-    nyqArg.type = SoapySDR::ArgInfo::BOOL;
-    infos.push_back(nyqArg);
-    return infos;
+    // Runtime controls (dac_rate, auto_dac_rate, interp_mode, vga_mode, nyquist_conjugate)
+    // are exposed via getSettingInfo() so SDRangel does not maintain conflicting
+    // duplicate stream/device argument maps. setupStream() still honors all kwargs
+    // programmatically for Python / C++ / GNU Radio callers.
+    return { };
 }
 
 SoapySDR::Stream* SoapyFL2K::setupStream(
@@ -184,33 +132,50 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         seen[ch] = true;
     }
 
-    _forceDualIq = (args.count("vga_mode") && args.at("vga_mode") == "dual_iq");
+    auto parseBoolArg = [](const std::string& s) noexcept -> bool {
+        return (s == "true" || s == "1" || s == "True" || s == "TRUE" || s == "yes" || s == "on");
+    };
+
+    // Apply stream kwargs ONLY when writeSetting() is not managing this instance
+    // (prevents stale cached m_streamArgSettings in SDRangel profiles from overwriting live settings,
+    // while keeping 100% compatibility with Python / C++ / GNU Radio scripts).
+    if (!_hasRuntimeSettings) {
+        if (args.count("vga_mode")) {
+            _forceDualIq = (args.at("vga_mode") == "dual_iq");
+        }
+        if (args.count("nyquist_conjugate")) {
+            _autoNyquistConjugate = !(args.at("nyquist_conjugate") == "false" || args.at("nyquist_conjugate") == "0");
+        }
+        if (args.count("dac_rate")) {
+            const double dr = std::strtod(args.at("dac_rate").c_str(), nullptr);
+            if (dr >= 1e6) {
+                _dacTargetRate.store(std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, dr)));
+            }
+        }
+        if (args.count("auto_dac_rate")) {
+            const bool en = parseBoolArg(args.at("auto_dac_rate"));
+            _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq && en);
+        }
+        if (args.count("interp_mode")) {
+            const std::string& m = args.at("interp_mode");
+            InterpMode imode = InterpMode::Auto;
+            if (m == "fast") {
+                imode = InterpMode::Fast;
+            } else if (m == "wideband_2x" || m == "wideband") {
+                imode = InterpMode::Wideband2x;
+            } else if (m == "wideband_4x") {
+                imode = InterpMode::Wideband4x;
+            }
+            _interpMode.store(static_cast<int>(imode));
+        }
+    }
+
     if (_forceDualIq && (!isComplex || _numTxChannels != 1 || (_basePin != 1 && _basePin != 2) || chans.size() != 1 || chans[0] != 0)) {
         throw std::runtime_error("SoapyFL2K: vga_mode=dual_iq is only supported on virtual channels VGA_G (vchan=1) or VGA_B (vchan=2)");
     }
-
-    _autoNyquistConjugate = !(args.count("nyquist_conjugate") && args.at("nyquist_conjugate") == "false");
-
-    if (args.count("dac_rate")) {
-        const double dr = std::stod(args.at("dac_rate"));
-        _dacTargetRate.store(std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, dr)));
+    if (_forceDualIq || _numTxChannels != 1) {
+        _autoDacRate.store(false);
     }
-
-    const bool explicitAutoDac = (args.count("auto_dac_rate") && args.at("auto_dac_rate") == "true");
-    _autoDacRate.store(_numTxChannels == 1 && !_forceDualIq && explicitAutoDac);
-
-    InterpMode imode = InterpMode::Auto;
-    if (args.count("interp_mode")) {
-        const std::string& m = args.at("interp_mode");
-        if (m == "fast") {
-            imode = InterpMode::Fast;
-        } else if (m == "wideband_2x" || m == "wideband") {
-            imode = InterpMode::Wideband2x;
-        } else if (m == "wideband_4x") {
-            imode = InterpMode::Wideband4x;
-        }
-    }
-    _interpMode.store(static_cast<int>(imode));
 
     if (format == SOAPY_SDR_CS16) {
         for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {

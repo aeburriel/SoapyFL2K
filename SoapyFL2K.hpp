@@ -113,6 +113,11 @@ public:
     double getMasterClockRate(void) const override;
     SoapySDR::RangeList getMasterClockRates(void) const override;
 
+    // Runtime Settings API (live controls in SDRangel / SoapySDR)
+    SoapySDR::ArgInfoList getSettingInfo(void) const override;
+    void writeSetting(const std::string& key, const std::string& value) override;
+    std::string readSetting(const std::string& key) const override;
+
     void setBandwidth(const int direction, const size_t channel, const double bw) override;
     double getBandwidth(const int direction, const size_t channel) const override;
     SoapySDR::RangeList getBandwidthRange(const int direction, const size_t channel) const override;
@@ -190,7 +195,8 @@ private:
     bool _forceDualIq = false;
     bool _autoNyquistConjugate = true;
     bool _allowDirectDacRates = false;
-    std::atomic<bool> _autoDacRate { false };
+    std::atomic<bool> _autoDacRate { true };
+    bool _hasRuntimeSettings = false;
 
     std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
     size_t _writeOffset = 0;
