@@ -9,11 +9,14 @@
 #include <SoapySDR/Errors.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
 
 namespace {
+
+constexpr size_t kCs16ChunkElems = 65536;
 
 inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
 {
@@ -22,14 +25,54 @@ inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
     return static_cast<int32_t>(std::max<int64_t>(1LL, std::min<int64_t>(256LL, combined)));
 }
 
+#if defined(__AVX2__)
+__attribute__((target("avx2")))
+inline void convertCs16ToCf32Avx2(const int16_t* __restrict src, float* __restrict dst, size_t numIqElems) noexcept
+{
+    const size_t totalScalars = numIqElems * 2; // Interleaved I, Q
+    const __m256 invScale = _mm256_set1_ps(1.0f / 32768.0f);
+    size_t i = 0;
+
+    for (; i + 16 <= totalScalars; i += 16) {
+        const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m128i lo16 = _mm256_castsi256_si128(v16);
+        const __m128i hi16 = _mm256_extracti128_si256(v16, 1);
+
+        const __m256 fLo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(lo16)), invScale);
+        const __m256 fHi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(hi16)), invScale);
+
+        _mm256_storeu_ps(dst + i, fLo);
+        _mm256_storeu_ps(dst + i + 8, fHi);
+    }
+
+    for (; i < totalScalars; ++i) {
+        dst[i] = static_cast<float>(src[i]) * (1.0f / 32768.0f);
+    }
+}
+#endif
+
+inline void convertCs16ToCf32(const int16_t* __restrict src, float* __restrict dst, size_t numIqElems) noexcept
+{
+#if defined(__AVX2__)
+    if (fl2k_dsp::cpuHasAvx2()) {
+        convertCs16ToCf32Avx2(src, dst, numIqElems);
+        return;
+    }
+#endif
+    const size_t totalScalars = numIqElems * 2;
+    for (size_t i = 0; i < totalScalars; ++i) {
+        dst[i] = static_cast<float>(src[i]) * (1.0f / 32768.0f);
+    }
+}
+
 } // namespace
 
 std::vector<std::string> SoapyFL2K::getStreamFormats(const int direction, const size_t) const
 {
     if (direction == SOAPY_SDR_TX) {
-        return { SOAPY_SDR_CS8, SOAPY_SDR_CF32, SOAPY_SDR_S8, SOAPY_SDR_F32 };
+        return { SOAPY_SDR_CS8, SOAPY_SDR_CS16, SOAPY_SDR_CF32, SOAPY_SDR_S8, SOAPY_SDR_F32 };
     }
-    return { SOAPY_SDR_CS8, SOAPY_SDR_CF32 };
+    return { SOAPY_SDR_CS8, SOAPY_SDR_CS16, SOAPY_SDR_CF32 };
 }
 
 std::string SoapyFL2K::getNativeStreamFormat(const int, const size_t, double& fullScale) const
@@ -109,7 +152,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
 {
     if (direction == SOAPY_SDR_RX) {
         std::lock_guard<std::mutex> lock(_instMutex);
-        if (format != SOAPY_SDR_CS8 && format != SOAPY_SDR_CF32) {
+        if (format != SOAPY_SDR_CS8 && format != SOAPY_SDR_CS16 && format != SOAPY_SDR_CF32) {
             throw std::runtime_error("SoapyFL2K dummy RX: unsupported format: " + format);
         }
         _rxBytesPerElem = SoapySDR::formatToSize(format);
@@ -123,7 +166,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
 
     std::lock_guard<std::mutex> lock(_instMutex);
 
-    const bool isComplex = (format == SOAPY_SDR_CS8 || format == SOAPY_SDR_CF32);
+    const bool isComplex = (format == SOAPY_SDR_CS8 || format == SOAPY_SDR_CS16 || format == SOAPY_SDR_CF32);
     const bool isReal = (format == SOAPY_SDR_S8 || format == SOAPY_SDR_F32);
     if (!isComplex && !isReal) {
         throw std::runtime_error("SoapyFL2K: unsupported TX stream format: " + format);
@@ -169,6 +212,12 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         }
     }
     _interpMode.store(static_cast<int>(imode));
+
+    if (format == SOAPY_SDR_CS16) {
+        for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {
+            _cs16ToCf32Buf[ch].assign(kCs16ChunkElems * 2, 0.0f);
+        }
+    }
 
     if (_hostSampleRate.load() <= MAX_DUC_HOST_RATE_HZ) {
         if (_autoDacRate.load() && _chan[0].centerFreq.load() > 0.0) {
@@ -375,7 +424,26 @@ int SoapyFL2K::writeStream(
 
     const double hostFs = _streamHostSampleRate;
     const double dacFs = _core->getEffectiveDacRate();
-    const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32);
+    const bool isCS16 = (_streamFormat == SOAPY_SDR_CS16);
+    const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32) || isCS16;
+    const size_t workElems = isCS16 ? std::min<size_t>(numElems, kCs16ChunkElems) : numElems;
+
+    const void* localBuffs[MAX_TX_CHANNELS] = { nullptr, nullptr, nullptr };
+    const void* const* activeBuffs = buffs;
+    if (isCS16) {
+        const size_t nBufs = std::min<size_t>(_activeChannels.size(), MAX_TX_CHANNELS);
+        for (size_t bIdx = 0; bIdx < nBufs; ++bIdx) {
+            if (buffs[bIdx] != nullptr) {
+                if (_cs16ToCf32Buf[bIdx].size() < workElems * 2) {
+                    _cs16ToCf32Buf[bIdx].resize(workElems * 2);
+                }
+                float* dst = _cs16ToCf32Buf[bIdx].data();
+                convertCs16ToCf32(static_cast<const int16_t*>(buffs[bIdx]), dst, workElems);
+                localBuffs[bIdx] = dst;
+            }
+        }
+        activeBuffs = localBuffs;
+    }
 
     const bool useDualIq = _streamDualIq;
     const size_t dualPinI = (_basePin == 2) ? 2 : 1;
@@ -429,10 +497,10 @@ int SoapyFL2K::writeStream(
         }
     };
 
-    // PATH A: Hybrid Half-Band (x1 / x2 / x4) + Fast-Path AVX2 Linear resampler for host rates < 7.7 MS/s
+    // PATH A: Hybrid Half-Band (x1 / x2 / x4) + Fast-Path AVX2 Linear resampler for host rates <= 20 MS/s
     if (doUpsample) {
         if (hostFs <= 0.0 || dacFs <= 0.0)
-            return static_cast<int>(numElems);
+            return static_cast<int>(workElems);
 
         const size_t leadCh = _activeChannels.empty() ? 0 : _activeChannels[0];
 
@@ -447,26 +515,26 @@ int SoapyFL2K::writeStream(
         // Check max stages needed across active channels to size reusable scratch buffers once
         uint32_t maxStages = 0;
         for (size_t bIdx = 0; bIdx < _activeChannels.size(); ++bIdx) {
-            if (buffs[bIdx] == nullptr)
+            if (activeBuffs[bIdx] == nullptr)
                 continue;
             const size_t ch = useDualIq ? 0 : _activeChannels[bIdx];
             maxStages = std::max(maxStages, selectHalfBandStages(ch, hostFs, dacFs));
         }
 
         if (maxStages >= 1) {
-            const size_t need1 = _activeChannels.size() * (numElems * 4); // 2x samples * 2 (I,Q)
+            const size_t need1 = _activeChannels.size() * (workElems * 4); // 2x samples * 2 (I,Q)
             if (_hbScratchStage1.size() < need1)
                 _hbScratchStage1.resize(need1);
         }
         if (maxStages >= 2) {
-            const size_t need2 = _activeChannels.size() * (numElems * 8); // 4x samples * 2 (I,Q)
+            const size_t need2 = _activeChannels.size() * (workElems * 8); // 4x samples * 2 (I,Q)
             if (_hbScratchStage2.size() < need2)
                 _hbScratchStage2.resize(need2);
         }
 
         const size_t numInputs = useDualIq ? 1 : _activeChannels.size();
         for (size_t bIdx = 0; bIdx < numInputs; ++bIdx) {
-            if (buffs[bIdx] == nullptr)
+            if (activeBuffs[bIdx] == nullptr)
                 continue;
 
             const size_t ch = useDualIq ? 0 : _activeChannels[bIdx];
@@ -488,32 +556,32 @@ int SoapyFL2K::writeStream(
                 _chan[ch].sincCompScaleQ8.load(std::memory_order_relaxed));
 
             if (stages == 0) {
-                prep[ch].ptr = buffs[bIdx];
-                prep[ch].count = numElems;
+                prep[ch].ptr = activeBuffs[bIdx];
+                prep[ch].count = workElems;
                 prep[ch].stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>((hostFs / dacFs) * 4294967296.0));
                 prep[ch].fmt = isCF32 ? fl2k_dsp::ResamplerInputFmt::CF32 : fl2k_dsp::ResamplerInputFmt::CS8;
             } else if (stages == 1) {
-                int32_t* s1 = _hbScratchStage1.data() + (bIdx * numElems * 4);
+                int32_t* s1 = _hbScratchStage1.data() + (bIdx * workElems * 4);
                 fl2k_dsp::upsampleHalfBand2xFromHost(
-                    buffs[bIdx], isCF32, numElems, gainQ8,
+                    activeBuffs[bIdx], isCF32, workElems, gainQ8,
                     _chan[ch].hb1HistI, _chan[ch].hb1HistQ, s1);
 
                 prep[ch].ptr = s1;
-                prep[ch].count = numElems * 2;
+                prep[ch].count = workElems * 2;
                 prep[ch].stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>(((2.0 * hostFs) / dacFs) * 4294967296.0));
                 prep[ch].fmt = fl2k_dsp::ResamplerInputFmt::PreScaledQ8;
             } else {
-                int32_t* s1 = _hbScratchStage1.data() + (bIdx * numElems * 4);
-                int32_t* s2 = _hbScratchStage2.data() + (bIdx * numElems * 8);
+                int32_t* s1 = _hbScratchStage1.data() + (bIdx * workElems * 4);
+                int32_t* s2 = _hbScratchStage2.data() + (bIdx * workElems * 8);
                 fl2k_dsp::upsampleHalfBand2xFromHost(
-                    buffs[bIdx], isCF32, numElems, gainQ8,
+                    activeBuffs[bIdx], isCF32, workElems, gainQ8,
                     _chan[ch].hb1HistI, _chan[ch].hb1HistQ, s1);
                 fl2k_dsp::upsampleHalfBand2xFromQ8(
-                    s1, numElems * 2,
+                    s1, workElems * 2,
                     _chan[ch].hb2HistI, _chan[ch].hb2HistQ, s2);
 
                 prep[ch].ptr = s2;
-                prep[ch].count = numElems * 4;
+                prep[ch].count = workElems * 4;
                 prep[ch].stepQ32 = std::max<uint64_t>(1ULL, static_cast<uint64_t>(((4.0 * hostFs) / dacFs) * 4294967296.0));
                 prep[ch].fmt = fl2k_dsp::ResamplerInputFmt::PreScaledQ8;
             }
@@ -607,22 +675,22 @@ int SoapyFL2K::writeStream(
                 break;
         }
 
-        return static_cast<int>(numElems);
+        return static_cast<int>(workElems);
     }
 
-    // PATH B: Direct 1:1 native sample rate (>= 7.7 MS/s)
+    // PATH B: Direct 1:1 native sample rate (> 20 MS/s when direct_sr=true)
     const bool isFloat = (_streamFormat == SOAPY_SDR_CF32 || _streamFormat == SOAPY_SDR_F32);
     size_t consumed = 0;
 
-    while (consumed < numElems) {
+    while (consumed < workElems) {
         int err = ensureSlots();
         if (err < 0)
             return (consumed > 0) ? static_cast<int>(consumed) : err;
 
         const size_t space = FL2K_BUF_LEN - _writeOffset;
-        const size_t chunk = std::min(space, numElems - consumed);
+        const size_t chunk = std::min(space, workElems - consumed);
 
-        if (useDualIq && buffs[0] != nullptr) {
+        if (useDualIq && activeBuffs[0] != nullptr) {
             int8_t* dstI = _core->pinBufferPtr(dualPinI, _curSlot[dualPinI]) + _writeOffset;
             int8_t* dstQ = _core->pinBufferPtr(dualPinQ, _curSlot[dualPinQ]) + _writeOffset;
             const int32_t gainQ8 = combineGainAndSincQ8(
@@ -630,7 +698,7 @@ int SoapyFL2K::writeStream(
                 _chan[0].sincCompScaleQ8.load(std::memory_order_relaxed));
 
             if (isFloat) {
-                const float* in = static_cast<const float*>(buffs[0]) + consumed * 2;
+                const float* in = static_cast<const float*>(activeBuffs[0]) + consumed * 2;
                 const float scale = (127.0f * static_cast<float>(gainQ8)) / 256.0f;
                 for (size_t i = 0; i < chunk; ++i) {
                     float fi = in[2 * i];
@@ -643,7 +711,7 @@ int SoapyFL2K::writeStream(
                     dstQ[i] = fl2k_dsp::clampS8(static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, fq)) * scale));
                 }
             } else {
-                const int8_t* in = static_cast<const int8_t*>(buffs[0]) + consumed * 2;
+                const int8_t* in = static_cast<const int8_t*>(activeBuffs[0]) + consumed * 2;
                 for (size_t i = 0; i < chunk; ++i) {
                     dstI[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i]) * gainQ8) >> 8);
                     dstQ[i] = fl2k_dsp::clampS8((static_cast<int32_t>(in[2 * i + 1]) * gainQ8) >> 8);
@@ -651,7 +719,7 @@ int SoapyFL2K::writeStream(
             }
         } else {
             for (size_t bIdx = 0; bIdx < _activeChannels.size(); ++bIdx) {
-                if (buffs[bIdx] == nullptr)
+                if (activeBuffs[bIdx] == nullptr)
                     continue;
                 const size_t logicalCh = _activeChannels[bIdx];
                 const size_t targetPin = frozenMapPin(logicalCh);
@@ -667,18 +735,18 @@ int SoapyFL2K::writeStream(
 
                 if (_isComplexFormat) {
                     if (isFloat) {
-                        const float* in = static_cast<const float*>(buffs[bIdx]) + consumed * 2;
+                        const float* in = static_cast<const float*>(activeBuffs[bIdx]) + consumed * 2;
                         phase = fl2k_dsp::mixComplexCF32(in, dst, chunk, phase, step, scale, invQ);
                     } else {
-                        const int8_t* in = static_cast<const int8_t*>(buffs[bIdx]) + consumed * 2;
+                        const int8_t* in = static_cast<const int8_t*>(activeBuffs[bIdx]) + consumed * 2;
                         phase = fl2k_dsp::mixComplexCS8(in, dst, chunk, phase, step, gainQ8, invQ);
                     }
                 } else {
                     if (isFloat) {
-                        const float* in = static_cast<const float*>(buffs[bIdx]) + consumed;
+                        const float* in = static_cast<const float*>(activeBuffs[bIdx]) + consumed;
                         phase = fl2k_dsp::mixRealF32(in, dst, chunk, phase, step, scale);
                     } else {
-                        const int8_t* in = static_cast<const int8_t*>(buffs[bIdx]) + consumed;
+                        const int8_t* in = static_cast<const int8_t*>(activeBuffs[bIdx]) + consumed;
                         phase = fl2k_dsp::mixRealS8(in, dst, chunk, phase, step, gainQ8);
                     }
                 }
