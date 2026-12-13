@@ -141,6 +141,13 @@ private:
         Wideband4x = 3
     };
 
+    enum class TestSignalMode : int {
+        Off = 0,
+        Carrier = 1,
+        SingleTone = 2,
+        TwoTone = 3
+    };
+
     void updateChannelNco(size_t channel);
     size_t mapLogicalToPin(size_t logicalCh) const noexcept;
     static uint32_t computeOptimalDacRate(double rfHz, double preferredHz) noexcept;
@@ -217,6 +224,11 @@ private:
     std::atomic<int> _quantMode { static_cast<int>(fl2k_dsp::QuantMode::TpdfDither) };
     std::atomic<bool> _softClipEnabled { false };
     std::atomic<double> _rfDriveDb { 0.0 };
+    std::atomic<int> _testSignalMode { 0 }; // TestSignalMode::Off
+    std::atomic<double> _testToneHz { 1000.0 };
+    uint32_t _testPhase1 = 0;
+    uint32_t _testPhase2 = 0;
+    std::vector<float> _testSigBuf;
     std::vector<int32_t> _hbScratchStage1;
     std::vector<int32_t> _hbScratchStage2;
 };

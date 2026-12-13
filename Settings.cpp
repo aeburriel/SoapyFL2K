@@ -59,6 +59,31 @@ fl2k_dsp::QuantMode parseQuantMode(const std::string& s) noexcept
     return fl2k_dsp::QuantMode::TpdfDither;
 }
 
+const char* testSignalToString(int modeVal) noexcept
+{
+    switch (modeVal) {
+    case 1:
+        return "carrier";
+    case 2:
+        return "single_tone";
+    case 3:
+        return "two_tone";
+    default:
+        return "off";
+    }
+}
+
+int parseTestSignalMode(const std::string& s) noexcept
+{
+    if (s == "carrier" || s == "cw")
+        return 1;
+    if (s == "single_tone" || s == "tone")
+        return 2;
+    if (s == "two_tone" || s == "imd")
+        return 3;
+    return 0;
+}
+
 // Exact, zero-error FL2000 PLL frequencies (VCO in 700..930 MHz with integer /5 or /6 dividers).
 // Provides 2 MHz granularity across 140-158 MS/s to hit the maximum-power upper Nyquist lobe
 // crest above 1 GHz while covering the 140-165 MHz 2m VHF null via 120/125 MS/s.
@@ -177,6 +202,17 @@ SoapyFL2K::SoapyFL2K(const SoapySDR::Kwargs& args)
         }
     }
 
+    if (args.count("test_signal")) {
+        _testSignalMode.store(parseTestSignalMode(args.at("test_signal")), std::memory_order_release);
+    }
+
+    if (args.count("test_tone_hz")) {
+        const double f = std::strtod(args.at("test_tone_hz").c_str(), nullptr);
+        if (std::isfinite(f)) {
+            _testToneHz.store(std::max(-200000.0, std::min(200000.0, f)), std::memory_order_release);
+        }
+    }
+
     SoapySDR::logf(
         SOAPY_SDR_INFO,
         "SoapyFL2K instance ready (dev #%u, pin=%s, TX channels=%zu) - AVX2 SIMD: %s",
@@ -251,6 +287,8 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
         info["quantizer"] = quantModeToString(_quantMode.load(std::memory_order_relaxed));
         info["soft_clip"] = _softClipEnabled.load(std::memory_order_relaxed) ? "true" : "false";
         info["rf_drive_db"] = std::to_string(_rfDriveDb.load(std::memory_order_relaxed));
+        info["test_signal"] = testSignalToString(_testSignalMode.load(std::memory_order_relaxed));
+        info["test_tone_hz"] = std::to_string(_testToneHz.load(std::memory_order_relaxed));
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
         info["dummy_rx"] = "true";
     }
@@ -840,6 +878,31 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
     driveArg.range = SoapySDR::Range(0.0, 12.0, 0.5);
     infos.push_back(driveArg);
 
+    SoapySDR::ArgInfo testSigArg;
+    testSigArg.key = "test_signal";
+    testSigArg.value = testSignalToString(_testSignalMode.load(std::memory_order_relaxed));
+    testSigArg.name = "RF Test Signal Generator";
+    testSigArg.description = "Override host TX stream with an internal calibration carrier or single/two-tone signal";
+    testSigArg.type = SoapySDR::ArgInfo::STRING;
+    testSigArg.options = { "off", "carrier", "single_tone", "two_tone" };
+    testSigArg.optionNames = {
+        "Off (Normal Host Stream)",
+        "CW Carrier (LO Center)",
+        "Single Tone (LO + Tone Offset)",
+        "Two-Tone IMD (+1.2 kHz Spacing)"
+    };
+    infos.push_back(testSigArg);
+
+    SoapySDR::ArgInfo testHzArg;
+    testHzArg.key = "test_tone_hz";
+    testHzArg.value = std::to_string(_testToneHz.load(std::memory_order_relaxed));
+    testHzArg.name = "Test Tone Offset (Hz)";
+    testHzArg.description = "Baseband frequency offset for Single/Two-Tone test modes (-200 to +200 kHz; negative = LSB)";
+    testHzArg.type = SoapySDR::ArgInfo::FLOAT;
+    testHzArg.units = "Hz";
+    testHzArg.range = SoapySDR::Range(-200000.0, 200000.0, 100.0);
+    infos.push_back(testHzArg);
+
     if (_numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
@@ -927,6 +990,17 @@ void SoapyFL2K::writeSetting(const std::string& key, const std::string& value)
         if (std::isfinite(d)) {
             _rfDriveDb.store(std::max(0.0, std::min(12.0, d)), std::memory_order_release);
         }
+    } else if (key == "test_signal") {
+        const int newMode = parseTestSignalMode(value);
+        if (newMode != _testSignalMode.exchange(newMode, std::memory_order_acq_rel)) {
+            _testPhase1 = 0;
+            _testPhase2 = 0;
+        }
+    } else if (key == "test_tone_hz") {
+        const double f = std::strtod(value.c_str(), nullptr);
+        if (std::isfinite(f)) {
+            _testToneHz.store(std::max(-200000.0, std::min(200000.0, f)), std::memory_order_release);
+        }
     }
 }
 
@@ -955,6 +1029,12 @@ std::string SoapyFL2K::readSetting(const std::string& key) const
     }
     if (key == "rf_drive_db") {
         return std::to_string(_rfDriveDb.load(std::memory_order_relaxed));
+    }
+    if (key == "test_signal") {
+        return testSignalToString(_testSignalMode.load(std::memory_order_relaxed));
+    }
+    if (key == "test_tone_hz") {
+        return std::to_string(_testToneHz.load(std::memory_order_relaxed));
     }
     return "";
 }

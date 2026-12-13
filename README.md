@@ -22,6 +22,7 @@ By driving the FL2000's triple 8-bit high-speed video DACs (**Red**, **Green**, 
 - **Master Clock API & Native High-Speed Direct Mode:** Exposes `setMasterClockRate()`, `getMasterClockRate()`, `getMasterClockRates()`, and `listSampleRates()`, and supports direct 1:1 streaming above `20 MS/s` up to `185 MS/s` when `direct_sr=true` is enabled (and `250 kS/s` – `20 MS/s` in real waveform mode when `direct_sr=true`), with bounded inverse-`sinc` compensation (up to `+6.0 dB`) and `sinc` null/Nyquist boundary warnings.
 - **VLF to L-Band Multi-Nyquist Zone Support & `auto_dac_rate` (Enabled by Default on Single-Channel):** Automatically folds RF frequencies above `dac_rate / 2` up to `1.8 GHz`, conjugates the `Q` branch in even Nyquist zones (2nd, 4th, ...) to preserve sideband orientation, and enables `auto_dac_rate` by default on single-channel virtual devices using hardware-verified PLL steps (`120–158 MS/s`) to avoid `sinc` nulls without risking `>= 160 MS/s` PLL unlock stalls.
 - **Configurable RF Drive & Soft-Clipper (`rf_drive_db`, `soft_clip`):** Adds up to `+12.0 dB` of pre-quantization drive boost and an optional cubic Q15 soft-clipper (`soft_clip=true`) to increase average power on variable-envelope signals (SSB, AM, wideband bursts) while reducing hard-clipping splatter.
+- **Built-In RF Test Signal Generator (`test_signal`, `test_tone_hz`):** Synthesizes an in-stream unmodulated `CW Carrier`, offset `Single Tone` (`-200` to `+200 kHz` USB/LSB), or `Two-Tone` (`+1.2 kHz` spacing, `3 dB` PAPR) signal directly inside `writeStream()` for instant PPM calibration, filter tuning, sideband/I-Q balance checks, and PA IMD3 / soft-clipper linearity testing in SDRangel without adding modulator channels.
 - **Live SoapySDR Telemetry Sensors (`readSensor`):** Exposes lock-free global device sensors (`dac_clock_mhz`, `dac_effective_mhz`, `usb_callbacks`, `usb_underflows`, `device_health`) and per-channel TX RF sensors (`nyquist_zone`, `nco_alias_mhz`, `sinc_loss_db`, `spectral_inversion`) for real-time monitoring in `SoapySDRUtil --probe`, SDRangel, Pothos, and Python.
 
 ---
@@ -101,7 +102,7 @@ sudo cmake --install build
 sudo ldconfig
 ```
 
-Verify detection of the three virtual RGB channels with:
+Verify detection of the three virtual RGB channels and live telemetry sensors with:
 
 ```bash
 SoapySDRUtil --find="driver=fl2k"
@@ -126,7 +127,7 @@ sdrangel --soapy
   - `SoapySDR ... FL2000 #0 [VGA_G (Green / I+Q)]`
   - `SoapySDR ... FL2000 #0 [VGA_B (Blue / Q+I)]`
 3. Set **SR** (baseband sample rate) on each tab within **`250000` – `20000000`** (`250 kS/s` – `20 MS/s`, default cap for stability; e.g., `1–3.26 MS/s` for typical modulations). Each tab can run at a different baseband rate and modulation (e.g., AM on Red, SSB on Green, WFM on Blue).
-4. Live device settings (`Physical DAC Clock (Hz)`, `Auto-Optimize DAC Clock`, `Resampler Filter Cascade`, `8-Bit DAC Quantizer`, `Soft Clipper`, `RF Drive Boost (dB)`, `Even Nyquist Q-Inversion`, and `VGA Output Mapping` on `G`/`B`) are exposed directly in the device settings panel and apply immediately even while streaming. `Auto-Optimize DAC Clock` is enabled by default on single-channel devices; uncheck it if you want to pin a manual `dac_rate` (such as `150000000`). Set **8-Bit DAC Quantizer** to `Adaptive Noise Shaping` for maximum in-band SNR on weak signals, and enable **Soft Clipper** with a modest **RF Drive Boost (dB)** when transmitting high-PAPR modes such as SSB or AM.
+4. Live device settings (`Physical DAC Clock (Hz)`, `Auto-Optimize DAC Clock`, `Resampler Filter Cascade`, `8-Bit DAC Quantizer`, `Soft Clipper`, `RF Drive Boost (dB)`, `RF Test Signal Generator`, `Test Tone Offset (Hz)`, `Even Nyquist Q-Inversion`, and `VGA Output Mapping` on `G`/`B`) are exposed directly in the device settings panel and apply immediately even while streaming. `Auto-Optimize DAC Clock` is enabled by default on single-channel devices; uncheck it if you want to pin a manual `dac_rate` (such as `150000000`). Set **8-Bit DAC Quantizer** to `Adaptive Noise Shaping` for maximum in-band SNR on weak signals, enable **Soft Clipper** with a modest **RF Drive Boost (dB)** when transmitting high-PAPR modes such as SSB or AM, or select **RF Test Signal Generator** (`CW Carrier`, `Single Tone`, or `Two-Tone IMD`) while TX is running to calibrate PPM, filters, or PA linearity without adding any modulator channels.
 5. Set **DIGITAL** gain to `46–48` for constant-envelope modes (FM, WFM, FSK, CW) or `40–42` (`-6 dBFS` headroom) for full-carrier **AM**. *(Note: `0 dB` represents `-48 dBFS` minimum output amplitude).*
 6. Adjust **LO ppm** in SDRangel to calibrate any frequency offset from the FL2000 PLL.
 7. **Pin routing (`RF out`) and conflict protection:**
@@ -209,7 +210,7 @@ finally:
 
 ### 4. Calibrating PPM Frequency Correction
 
-Run `fl2k_test -s 150e6` to measure your adapter's crystal + PLL error in PPM, or measure a transmitted unmodulated carrier at `f_target` with a calibrated receiver:
+Run `fl2k_test -s 150e6` to measure your adapter's crystal + PLL error in PPM, or measure a transmitted unmodulated carrier (`test_signal=carrier`) at `f_target` with a calibrated receiver:
 
 ```text
 PPM = ((f_measured - f_target) / f_target) * 1e6
@@ -236,6 +237,8 @@ Enter that value into SDRangel's **LO ppm** spinbox, pass `ppm=<value>` in the S
 | `quant_mode` | Setting / Arg | `tpdf` | 8-bit DAC quantizer for `SR <= 20 MS/s`: `tpdf` (AVX2 Triangular PDF dither, spur-free floor), `noise_shaping` (adaptive NCO-tracked 1st/2nd-order error feedback for max in-band SNR), or `trunc` (raw 8-bit truncation) |
 | `soft_clip` | Setting / Arg | `false` | Enables cubic Q15 soft-clipping before 8-bit quantization to smooth peaks and reduce adjacent-channel splatter |
 | `rf_drive_db` | Setting / Arg | `0.0` | Additional pre-quantization drive gain in dB (`0.0` to `12.0 dB`) for boosting average power on high-PAPR signals |
+| `test_signal` | Setting / Arg | `off` | In-stream calibration generator while TX is active: `off`, `carrier` (LO center CW), `single_tone` (LO + `test_tone_hz`), or `two_tone` (`test_tone_hz` and `+/- 1200 Hz` pair for IMD3 testing) |
+| `test_tone_hz` | Setting / Arg | `1000.0` | Baseband frequency offset in Hz (`-200000` to `+200000`, step `100 Hz`) for `single_tone` and `two_tone` modes (positive = USB, negative = LSB) |
 | `vga_mode` | Setting (`vchan=1,2`) | `auto` | `auto` (Direct-RF/DC on selected VGA pin) or `dual_iq` (baseband `I -> Green, Q -> Blue` on `VGA_G`; swapped `I -> Blue, Q -> Green` on `VGA_B`; leaves `Red` free) |
 | `nyquist_conjugate` | Setting / Arg | `true` | Automatically invert `Q` in even Nyquist zones to preserve sideband order |
 

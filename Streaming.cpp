@@ -114,9 +114,9 @@ std::string SoapyFL2K::getNativeStreamFormat(const int, const size_t, double& fu
 SoapySDR::ArgInfoList SoapyFL2K::getStreamArgsInfo(const int, const size_t) const
 {
     // Runtime controls (dac_rate, auto_dac_rate, interp_mode, quant_mode, soft_clip,
-    // rf_drive_db, vga_mode, nyquist_conjugate) are exposed via getSettingInfo() so SDRangel
-    // does not maintain conflicting duplicate stream/device argument maps. setupStream() still
-    // honors all kwargs programmatically for Python / C++ / GNU Radio callers.
+    // rf_drive_db, test_signal, test_tone_hz, vga_mode, nyquist_conjugate) are exposed via
+    // getSettingInfo() so SDRangel does not maintain conflicting duplicate stream/device argument
+    // maps. setupStream() still honors all kwargs programmatically for Python / C++ / GNU Radio.
     return { };
 }
 
@@ -217,6 +217,23 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
                 _rfDriveDb.store(std::max(0.0, std::min(12.0, d)), std::memory_order_release);
             }
         }
+        if (args.count("test_signal")) {
+            const std::string& ts = args.at("test_signal");
+            int tmode = 0;
+            if (ts == "carrier" || ts == "cw")
+                tmode = 1;
+            else if (ts == "single_tone" || ts == "tone")
+                tmode = 2;
+            else if (ts == "two_tone" || ts == "imd")
+                tmode = 3;
+            _testSignalMode.store(tmode, std::memory_order_release);
+        }
+        if (args.count("test_tone_hz")) {
+            const double f = std::strtod(args.at("test_tone_hz").c_str(), nullptr);
+            if (std::isfinite(f)) {
+                _testToneHz.store(std::max(-200000.0, std::min(200000.0, f)), std::memory_order_release);
+            }
+        }
     }
 
     const bool dualIq = _forceDualIq.load(std::memory_order_acquire);
@@ -302,6 +319,8 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     _curSlot = { -1, -1, -1 };
     _writeOffset = 0;
     _txFadeInRemaining = TX_RAMP_SAMPLES;
+    _testPhase1 = 0;
+    _testPhase2 = 0;
 
     // Freeze pin topology and host sample rate for the lifetime of this active stream
     // to prevent mid-buffer PATH A/B switches and hot-reconfiguration race crashes
@@ -458,15 +477,87 @@ int SoapyFL2K::writeStream(
 
     const double hostFs = _streamHostSampleRate;
     const double dacFs = _core->getEffectiveDacRate();
-    const bool isCS16 = (_streamFormat == SOAPY_SDR_CS16);
-    const bool isCF32 = (_streamFormat == SOAPY_SDR_CF32) || isCS16;
+    const auto testMode = static_cast<TestSignalMode>(_testSignalMode.load(std::memory_order_relaxed));
+    const bool useTestSignal = (testMode != TestSignalMode::Off);
+    const bool isCS16 = !useTestSignal && (_streamFormat == SOAPY_SDR_CS16);
+    const bool isCF32 = useTestSignal || (_streamFormat == SOAPY_SDR_CF32) || isCS16;
     const size_t workElems = isCS16 ? std::min<size_t>(numElems, fl2k_dsp::CS16_CHUNK_ELEMS) : numElems;
     const bool softClip = _softClipEnabled.load(std::memory_order_relaxed);
     const double driveDb = _rfDriveDb.load(std::memory_order_relaxed);
 
     const void* localBuffs[MAX_TX_CHANNELS] = { nullptr, nullptr, nullptr };
     const void* const* activeBuffs = buffs;
-    if (isCS16) {
+
+    if (useTestSignal) {
+        const size_t floatsPerSample = _isComplexFormat ? 2u : 1u;
+        if (_testSigBuf.size() < workElems * floatsPerSample) {
+            _testSigBuf.resize(workElems * floatsPerSample);
+        }
+
+        float* dst = _testSigBuf.data();
+        const double nyqLimit = 0.45 * hostFs;
+        const double rawF1 = _testToneHz.load(std::memory_order_relaxed);
+        const double f1 = std::max(-nyqLimit, std::min(nyqLimit, rawF1));
+        const double baseTwoTone = (std::abs(f1) < 1.0) ? 700.0 : f1;
+        const double f2 = std::max(-nyqLimit, std::min(nyqLimit, baseTwoTone + ((baseTwoTone >= 0.0) ? 1200.0 : -1200.0)));
+
+        const int64_t step1Signed = (hostFs > 0.0) ? static_cast<int64_t>(std::llround((f1 / hostFs) * 4294967296.0)) : 0LL;
+        const int64_t step2Signed = (hostFs > 0.0) ? static_cast<int64_t>(std::llround((f2 / hostFs) * 4294967296.0)) : 0LL;
+        const uint32_t step1 = static_cast<uint32_t>(step1Signed);
+        const uint32_t step2 = static_cast<uint32_t>(step2Signed);
+
+        uint32_t p1 = _testPhase1;
+        uint32_t p2 = _testPhase2;
+        constexpr float kInvQ15 = 1.0f / 32768.0f;
+
+        if (testMode == TestSignalMode::Carrier) {
+            if (_isComplexFormat) {
+                for (size_t i = 0; i < workElems; ++i) {
+                    dst[2 * i] = 1.0f;
+                    dst[2 * i + 1] = 0.0f;
+                }
+            } else {
+                std::fill(dst, dst + workElems, 1.0f);
+            }
+        } else if (testMode == TestSignalMode::SingleTone) {
+            for (size_t i = 0; i < workElems; ++i) {
+                int32_t sSin, sCos;
+                fl2k_dsp::sincosQ15Scalar(p1, sSin, sCos);
+                if (_isComplexFormat) {
+                    dst[2 * i] = static_cast<float>(sCos) * kInvQ15;
+                    dst[2 * i + 1] = static_cast<float>(sSin) * kInvQ15;
+                } else {
+                    dst[i] = static_cast<float>(sCos) * kInvQ15;
+                }
+                p1 += step1;
+            }
+        } else {
+            // TestSignalMode::TwoTone (0.5 + 0.5 equal-tone envelope, 3.01 dB PAPR)
+            constexpr float kHalfInvQ15 = 0.5f / 32768.0f;
+            for (size_t i = 0; i < workElems; ++i) {
+                int32_t sin1, cos1, sin2, cos2;
+                fl2k_dsp::sincosQ15Scalar(p1, sin1, cos1);
+                fl2k_dsp::sincosQ15Scalar(p2, sin2, cos2);
+                if (_isComplexFormat) {
+                    dst[2 * i] = static_cast<float>(cos1 + cos2) * kHalfInvQ15;
+                    dst[2 * i + 1] = static_cast<float>(sin1 + sin2) * kHalfInvQ15;
+                } else {
+                    dst[i] = static_cast<float>(cos1 + cos2) * kHalfInvQ15;
+                }
+                p1 += step1;
+                p2 += step2;
+            }
+        }
+
+        _testPhase1 = p1;
+        _testPhase2 = p2;
+
+        const size_t nBufs = std::min<size_t>(_activeChannels.size(), MAX_TX_CHANNELS);
+        for (size_t bIdx = 0; bIdx < nBufs; ++bIdx) {
+            localBuffs[bIdx] = dst;
+        }
+        activeBuffs = localBuffs;
+    } else if (isCS16) {
         const size_t nBufs = std::min<size_t>(_activeChannels.size(), MAX_TX_CHANNELS);
         for (size_t bIdx = 0; bIdx < nBufs; ++bIdx) {
             if (buffs[bIdx] != nullptr) {
@@ -734,7 +825,7 @@ int SoapyFL2K::writeStream(
     }
 
     // PATH B: Direct 1:1 native sample rate (> 20 MS/s when direct_sr=true)
-    const bool isFloat = (_streamFormat == SOAPY_SDR_CF32 || _streamFormat == SOAPY_SDR_F32);
+    const bool isFloat = useTestSignal || (_streamFormat == SOAPY_SDR_CF32 || _streamFormat == SOAPY_SDR_F32);
     size_t consumed = 0;
 
     while (consumed < workElems) {
