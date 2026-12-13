@@ -182,6 +182,8 @@ public:
                     _dev = nullptr;
                 }
                 if (fl2k_open(&_dev, _devIndex) < 0 || _dev == nullptr) {
+                    _dev = nullptr;
+                    _needsReopen.store(true);
                     SoapySDR::logf(SOAPY_SDR_ERROR, "Failed to reopen FL2000 #%u", _devIndex);
                     return -1;
                 }
@@ -206,21 +208,9 @@ public:
                 return -1;
             }
 
-            fl2k_set_sample_rate(_dev, _targetDacRate);
-            const uint32_t actual = fl2k_get_sample_rate(_dev);
-            if (actual > 0) {
-                _actualDacRate.store(static_cast<double>(actual));
-            }
-        } else if (_dev != nullptr) {
-            // Engine already running cleanly on _zeroBuf: ensure latest requested DAC clock is applied
-            const uint32_t currentActual = fl2k_get_sample_rate(_dev);
-            if (currentActual == 0 || std::abs(static_cast<double>(currentActual) - static_cast<double>(_targetDacRate)) > 1.0) {
-                fl2k_set_sample_rate(_dev, _targetDacRate);
-                const uint32_t actual = fl2k_get_sample_rate(_dev);
-                if (actual > 0) {
-                    _actualDacRate.store(static_cast<double>(actual));
-                }
-            }
+            syncHardwareDacRateLocked(true);
+        } else {
+            syncHardwareDacRateLocked(false);
         }
 
         for (size_t p = 0; p < NUM_PINS; ++p) {
@@ -430,6 +420,22 @@ private:
         }
     }
 
+    void syncHardwareDacRateLocked(bool forceSet)
+    {
+        if (_dev == nullptr)
+            return;
+
+        const uint32_t currentActual = forceSet ? 0u : fl2k_get_sample_rate(_dev);
+        if (forceSet || currentActual == 0
+            || std::abs(static_cast<double>(currentActual) - static_cast<double>(_targetDacRate)) > 1.0) {
+            fl2k_set_sample_rate(_dev, _targetDacRate);
+            const uint32_t actual = fl2k_get_sample_rate(_dev);
+            if (actual > 0) {
+                _actualDacRate.store(static_cast<double>(actual));
+            }
+        }
+    }
+
     void resetPinRing(size_t pin, bool activeState)
     {
         if (pin >= NUM_PINS)
@@ -483,6 +489,9 @@ private:
             _needsReopen.store(true);
             for (auto& r : _rings) {
                 std::lock_guard<std::mutex> lock(r.mtx);
+                r.state = PinState::IDLE;
+                r.inFlightSlot = -1;
+                r.readyQueue.clear();
                 r.cond.notify_all();
             }
             _statusCond.notify_all();
