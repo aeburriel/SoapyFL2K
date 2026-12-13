@@ -37,6 +37,27 @@ const char* interpModeToString(int modeVal) noexcept
     }
 }
 
+const char* quantModeToString(int qVal) noexcept
+{
+    switch (qVal) {
+    case 0:
+        return "trunc";
+    case 2:
+        return "noise_shaping";
+    default:
+        return "tpdf";
+    }
+}
+
+fl2k_dsp::QuantMode parseQuantMode(const std::string& s) noexcept
+{
+    if (s == "trunc" || s == "truncate" || s == "none")
+        return fl2k_dsp::QuantMode::Truncate;
+    if (s == "noise_shaping" || s == "shaped")
+        return fl2k_dsp::QuantMode::NoiseShaping;
+    return fl2k_dsp::QuantMode::TpdfDither;
+}
+
 // Exact, zero-error FL2000 PLL frequencies (VCO in 700..930 MHz with integer /5 or /6 dividers).
 // Provides 2 MHz granularity across 140-158 MS/s to hit the maximum-power upper Nyquist lobe
 // crest above 1 GHz while covering the 140-165 MHz 2m VHF null via 120/125 MS/s.
@@ -140,6 +161,10 @@ SoapyFL2K::SoapyFL2K(const SoapySDR::Kwargs& args)
         _core->setPpm(std::strtod(args.at("ppm").c_str(), nullptr));
     }
 
+    if (args.count("quant_mode")) {
+        _quantMode.store(static_cast<int>(parseQuantMode(args.at("quant_mode"))), std::memory_order_release);
+    }
+
     SoapySDR::logf(
         SOAPY_SDR_INFO,
         "SoapyFL2K instance ready (dev #%u, pin=%s, TX channels=%zu) - AVX2 SIMD: %s",
@@ -211,6 +236,7 @@ SoapySDR::Kwargs SoapyFL2K::getChannelInfo(const int direction, const size_t cha
         info["resampler"] = (hbStages == 2)
             ? "halfband_4x+linear_avx2"
             : ((hbStages == 1) ? "halfband_2x+linear_avx2" : "linear_avx2");
+        info["quantizer"] = quantModeToString(_quantMode.load(std::memory_order_relaxed));
     } else if (direction == SOAPY_SDR_RX && channel == 0) {
         info["dummy_rx"] = "true";
     }
@@ -768,6 +794,20 @@ SoapySDR::ArgInfoList SoapyFL2K::getSettingInfo(void) const
     };
     infos.push_back(interpArg);
 
+    SoapySDR::ArgInfo quantArg;
+    quantArg.key = "quant_mode";
+    quantArg.value = quantModeToString(_quantMode.load(std::memory_order_relaxed));
+    quantArg.name = "8-Bit DAC Quantizer";
+    quantArg.description = "TPDF dither or adaptive NCO-tracked noise shaping to boost in-band SNR/SFDR";
+    quantArg.type = SoapySDR::ArgInfo::STRING;
+    quantArg.options = { "trunc", "tpdf", "noise_shaping" };
+    quantArg.optionNames = {
+        "Truncate (Fast raw 8-bit)",
+        "TPDF Dither (AVX2 spur-free floor)",
+        "Adaptive Noise Shaping (Max in-band SNR)"
+    };
+    infos.push_back(quantArg);
+
     if (_numTxChannels == 1 && (_basePin == 1 || _basePin == 2)) {
         SoapySDR::ArgInfo modeArg;
         modeArg.key = "vga_mode";
@@ -840,6 +880,14 @@ void SoapyFL2K::writeSetting(const std::string& key, const std::string& value)
         for (size_t ch = 0; ch < _numTxChannels; ++ch) {
             updateChannelNco(ch);
         }
+    } else if (key == "quant_mode") {
+        _quantMode.store(static_cast<int>(parseQuantMode(value)), std::memory_order_relaxed);
+        for (size_t ch = 0; ch < MAX_TX_CHANNELS; ++ch) {
+            _chan[ch].quantState.err1I = 0;
+            _chan[ch].quantState.err2I = 0;
+            _chan[ch].quantState.err1Q = 0;
+            _chan[ch].quantState.err2Q = 0;
+        }
     }
 }
 
@@ -859,6 +907,9 @@ std::string SoapyFL2K::readSetting(const std::string& key) const
     }
     if (key == "nyquist_conjugate") {
         return _autoNyquistConjugate.load() ? "true" : "false";
+    }
+    if (key == "quant_mode") {
+        return quantModeToString(_quantMode.load(std::memory_order_relaxed));
     }
     return "";
 }

@@ -222,6 +222,34 @@ __attribute__((target("avx2"))) static inline void pack8Int32ToInt8Avx2(__m256i 
     _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), packed8);
 }
 
+// Advance 8 parallel Xorshift32 lanes and return 8 TPDF Q15 dither values + +0.5 LSB rounding bias (+16384).
+__attribute__((target("avx2"))) static inline __m256i nextTpdfRoundingBiasQ15Avx2(__m256i& rngVec) noexcept
+{
+    rngVec = _mm256_xor_si256(rngVec, _mm256_slli_epi32(rngVec, 13));
+    rngVec = _mm256_xor_si256(rngVec, _mm256_srli_epi32(rngVec, 17));
+    rngVec = _mm256_xor_si256(rngVec, _mm256_slli_epi32(rngVec, 5));
+
+    const __m256i mask15 = _mm256_set1_epi32(0x7FFF);
+    const __m256i u1 = _mm256_and_si256(rngVec, mask15);
+    const __m256i u2 = _mm256_and_si256(_mm256_srli_epi32(rngVec, 16), mask15);
+    // (u1 - 16384) + (u2 - 16384) + 16384 == u1 + u2 - 16384
+    return _mm256_sub_epi32(_mm256_add_epi32(u1, u2), _mm256_set1_epi32(16384));
+}
+
+__attribute__((target("avx2"))) static inline __m256i initRngVecAvx2(uint32_t seed) noexcept
+{
+    const uint32_t b = (seed != 0) ? seed : 0x9E3779B9u;
+    return _mm256_setr_epi32(
+        static_cast<int32_t>(b ^ 0x13579BDFu),
+        static_cast<int32_t>(b ^ 0x2468ACE1u),
+        static_cast<int32_t>(b ^ 0x369CF258u),
+        static_cast<int32_t>(b ^ 0x48C0159Du),
+        static_cast<int32_t>(b ^ 0x5AF05AF1u),
+        static_cast<int32_t>(b ^ 0x6C39A5C3u),
+        static_cast<int32_t>(b ^ 0x7E7E7E7Fu),
+        static_cast<int32_t>(b ^ 0x89ABCDEFu));
+}
+
 __attribute__((target("avx2"))) inline uint32_t mixComplexCF32Avx2(
     const float* inIQ,
     int8_t* outDac,
@@ -566,6 +594,96 @@ inline void convertCs16ToCf32(const int16_t* __restrict src, float* __restrict d
 }
 
 // ---------------- HYBRID HALF-BAND (x2 / x4) + FAST-PATH AVX2 LINEAR RESAMPLER ----------------
+
+// 8-bit DAC quantization & spectral noise-shaping modes.
+enum class QuantMode : uint8_t {
+    Truncate = 0, // Zero-overhead arithmetic truncation (sum >> 15)
+    TpdfDither = 1, // AVX2 Triangular PDF dither (eliminates coherent quantization spurs)
+    NoiseShaping = 2 // Adaptive 1st/2nd-order error-feedback notch (pushes 8-bit noise away from NCO)
+};
+
+// Persistent per-channel PRNG and error-feedback delay line (Q15 sub-LSB residuals).
+struct QuantState {
+    uint32_t rng = 0x9E3779B9u;
+    int32_t err1I = 0; // z^-1 Q15 quantization error (RF or I pin)
+    int32_t err2I = 0; // z^-2 Q15 quantization error (RF or I pin)
+    int32_t err1Q = 0; // z^-1 Q15 quantization error (Q pin in dual_iq)
+    int32_t err2Q = 0; // z^-2 Q15 quantization error (Q pin in dual_iq)
+
+    void reset(uint32_t seedOffset = 0) noexcept
+    {
+        rng = 0x9E3779B9u ^ (seedOffset * 0x85EBCA6Bu);
+        if (rng == 0)
+            rng = 0x9E3779B9u;
+        err1I = 0;
+        err2I = 0;
+        err1Q = 0;
+        err2Q = 0;
+    }
+};
+
+// Select noise-transfer-function (NTF) notch placement from the 32-bit NCO phase increment:
+//   0 -> H(z) = 1 - z^-1 (notch at DC, best when NCO < 0.165 * fs)
+//   1 -> H(z) = 1 + z^-2 (notch at fs/4, best when 0.165 * fs <= NCO <= 0.335 * fs)
+//   2 -> H(z) = 1 + z^-1 (notch at fs/2, best when NCO > 0.335 * fs, e.g. 55 MHz @ 150 MS/s)
+static inline int selectNoiseShapeBand(uint32_t ncoStep) noexcept
+{
+    if (ncoStep < 0x2A3D70A4u) // < 0.165 * 2^32
+        return 0;
+    if (ncoStep <= 0x55C28F5Cu) // <= 0.335 * 2^32
+        return 1;
+    return 2;
+}
+
+static inline uint32_t xorshift32Scalar(uint32_t& state) noexcept
+{
+    uint32_t x = state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state = x;
+    return x;
+}
+
+// Generate zero-mean 1-LSB peak-to-peak Triangular PDF dither in Q15 ([-32768, +32766]).
+static inline int32_t nextTpdfQ15Scalar(uint32_t& rng) noexcept
+{
+    const uint32_t r = xorshift32Scalar(rng);
+    const int32_t u1 = static_cast<int32_t>(r & 0x7FFFu) - 16384;
+    const int32_t u2 = static_cast<int32_t>((r >> 16) & 0x7FFFu) - 16384;
+    return u1 + u2;
+}
+
+// Quantize a Q15 pre-DAC value (nominally [-127*32768, +127*32768]) to int8 [-127, +127]
+// with TPDF dither and adaptive multiplier-free error feedback.
+static inline int8_t quantizeQ15NoiseShaped(
+    int32_t valQ15,
+    int shapeBand,
+    uint32_t& rng,
+    int32_t& err1,
+    int32_t& err2) noexcept
+{
+    int32_t fb = 0;
+    if (shapeBand == 0) {
+        fb = -err1; // NTF = 1 - z^-1 (suppresses quantization floor near DC / low VHF alias)
+    } else if (shapeBand == 1) {
+        fb = err2; // NTF = 1 + z^-2 (exact notch at fs/4 sweet-spot)
+    } else {
+        fb = err1; // NTF = 1 + z^-1 (suppresses quantization floor near fs/2 upper Nyquist)
+    }
+
+    // Add 0.25-LSB TPDF dither to prevent limit-cycle idle tones in the feedback loop
+    const int32_t dither = nextTpdfQ15Scalar(rng) >> 2;
+    const int32_t x = valQ15 + fb;
+    const int8_t q = clampS8((x + dither + 16384) >> 15);
+
+    // Compute bounded Q15 quantization error e[n] = (q << 15) - x to prevent overload wind-up
+    int32_t err = (static_cast<int32_t>(q) << 15) - x;
+    err = std::max(-65536, std::min(65536, err));
+    err2 = err1;
+    err1 = err;
+    return q;
+}
 
 enum class ResamplerInputFmt : uint8_t {
     CS8 = 0,
@@ -992,22 +1110,24 @@ inline size_t mixLinearInterpNco(
         posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, inputDone);
 }
 
-// ---------------- CONTINUOUS LINEAR RESAMPLER FOR BASEBAND DUAL-IQ ----------------
-// Routes linearly interpolated I -> outG (Green, Pin 2) and Q -> outB (Blue, Pin 3),
-// leaving Red (Pin 1) idle for classic osmo-fl2k Direct-RF wiring.
+// ---------------- CONTINUOUS LINEAR RESAMPLER + NCO ----------------
 
-inline size_t mixLinearInterpDualIqScalar(
+inline size_t mixLinearInterpNcoScalar(
     const void* inBuf,
     ResamplerInputFmt fmt,
     size_t inCount,
-    int8_t* outG,
-    int8_t* outB,
+    int8_t* outDac,
     size_t outMax,
     uint64_t& posQ32,
     uint64_t stepQ32,
     int32_t& prevI,
     int32_t& prevQ,
+    uint32_t& ncoPhase,
+    uint32_t ncoStep,
     int32_t gainQ8,
+    bool invertQ,
+    QuantMode qMode,
+    QuantState& qState,
     bool& inputDone) noexcept
 {
     if (inCount == 0) {
@@ -1020,8 +1140,15 @@ inline size_t mixLinearInterpDualIqScalar(
     }
 
     const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
+    const int32_t qSign = invertQ ? 1 : -1;
+    const int shapeBand = selectNoiseShapeBand(ncoStep);
+
     const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
     uint64_t pos = posQ32;
+    uint32_t phase = ncoPhase;
+    uint32_t rng = qState.rng;
+    int32_t err1 = qState.err1I;
+    int32_t err2 = qState.err2I;
     size_t generated = 0;
 
     size_t cachedIdx = ~static_cast<size_t>(0);
@@ -1044,10 +1171,20 @@ inline size_t mixLinearInterpDualIqScalar(
         const int32_t curI = (i0 + (((i1 - i0) * fracQ15) >> 15)) >> 8;
         const int32_t curQ = (q0 + (((q1 - q0) * fracQ15) >> 15)) >> 8;
 
-        outG[generated] = clampS8(curI);
-        outB[generated] = clampS8(curQ);
-        ++generated;
+        int32_t sSin, sCos;
+        sincosQ15Scalar(phase, sSin, sCos);
+        const int32_t rfQ15 = curI * sCos + qSign * curQ * sSin;
+
+        if (qMode == QuantMode::NoiseShaping) {
+            outDac[generated++] = quantizeQ15NoiseShaped(rfQ15, shapeBand, rng, err1, err2);
+        } else if (qMode == QuantMode::TpdfDither) {
+            outDac[generated++] = clampS8((rfQ15 + nextTpdfQ15Scalar(rng) + 16384) >> 15);
+        } else {
+            outDac[generated++] = clampS8(rfQ15 >> 15);
+        }
+
         pos += stepQ32;
+        phase += ncoStep;
     }
 
     if (pos >= endPosQ32) {
@@ -1059,22 +1196,30 @@ inline size_t mixLinearInterpDualIqScalar(
     }
 
     posQ32 = pos;
+    ncoPhase = phase;
+    qState.rng = rng;
+    qState.err1I = err1;
+    qState.err2I = err2;
     return generated;
 }
 
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
-__attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
+__attribute__((target("avx2"))) inline size_t mixLinearInterpNcoAvx2(
     const void* inBuf,
     ResamplerInputFmt fmt,
     size_t inCount,
-    int8_t* outG,
-    int8_t* outB,
+    int8_t* outDac,
     size_t outMax,
     uint64_t& posQ32,
     uint64_t stepQ32,
     int32_t& prevI,
     int32_t& prevQ,
+    uint32_t& ncoPhase,
+    uint32_t ncoStep,
     int32_t gainQ8,
+    bool invertQ,
+    QuantMode qMode,
+    QuantState& qState,
     bool& inputDone) noexcept
 {
     if (inCount == 0) {
@@ -1088,8 +1233,26 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
 
     const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
     const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
+    const int shapeBand = selectNoiseShapeBand(ncoStep);
     uint64_t pos = posQ32;
+    uint32_t phase = ncoPhase;
+    uint32_t rng = qState.rng;
+    int32_t err1 = qState.err1I;
+    int32_t err2 = qState.err2I;
+    __m256i rngVec = initRngVecAvx2(rng);
     size_t generated = 0;
+
+    const __m256i quarterPi = _mm256_set1_epi32(0x40000000u);
+    const __m256i step8 = _mm256_set1_epi32(static_cast<int32_t>(ncoStep * 8u));
+    __m256i pVec = _mm256_setr_epi32(
+        static_cast<int32_t>(phase),
+        static_cast<int32_t>(phase + ncoStep),
+        static_cast<int32_t>(phase + ncoStep * 2u),
+        static_cast<int32_t>(phase + ncoStep * 3u),
+        static_cast<int32_t>(phase + ncoStep * 4u),
+        static_cast<int32_t>(phase + ncoStep * 5u),
+        static_cast<int32_t>(phase + ncoStep * 6u),
+        static_cast<int32_t>(phase + ncoStep * 7u));
 
     const uint64_t s1 = stepQ32;
     const uint64_t s2 = stepQ32 * 2ULL;
@@ -1104,12 +1267,11 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
     int32_t i0 = prevI, q0 = prevQ, di = 0, dq = 0;
 
     while (generated + 8 <= outMax && (pos + s7) < endPosQ32) {
-        __m256i curI, curQ;
+        __m256i sI, sQ;
         const size_t idx0 = static_cast<size_t>(pos >> 32);
         const size_t idx7 = static_cast<size_t>((pos + s7) >> 32);
 
         if (idx0 == idx7) {
-            // FAST PATH: all 8 I/Q outputs interpolate across the exact same (idx0 - 1, idx0) pair
             if (idx0 != cachedIdx) {
                 cachedIdx = idx0;
                 if (idx0 == 0) {
@@ -1139,8 +1301,294 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
             const __m256i vDi = _mm256_set1_epi32(di);
             const __m256i vDq = _mm256_set1_epi32(dq);
 
-            curI = _mm256_srai_epi32(_mm256_add_epi32(vI0, _mm256_srai_epi32(_mm256_mullo_epi32(vDi, vFrac), 15)), 8);
-            curQ = _mm256_srai_epi32(_mm256_add_epi32(vQ0, _mm256_srai_epi32(_mm256_mullo_epi32(vDq, vFrac), 15)), 8);
+            sI = _mm256_srai_epi32(_mm256_add_epi32(vI0, _mm256_srai_epi32(_mm256_mullo_epi32(vDi, vFrac), 15)), 8);
+            sQ = _mm256_srai_epi32(_mm256_add_epi32(vQ0, _mm256_srai_epi32(_mm256_mullo_epi32(vDq, vFrac), 15)), 8);
+            pos += s8;
+        } else {
+            alignas(32) int32_t iArr[8];
+            alignas(32) int32_t qArr[8];
+
+            for (int k = 0; k < 8; ++k) {
+                const size_t idx = static_cast<size_t>(pos >> 32);
+                if (idx != cachedIdx) {
+                    cachedIdx = idx;
+                    if (idx == 0) {
+                        i0 = prevI;
+                        q0 = prevQ;
+                    } else {
+                        loadResamplerSampleQ8(inBuf, fmt, idx - 1, gainQ8, fScaleQ8, i0, q0);
+                    }
+                    int32_t i1, q1;
+                    loadResamplerSampleQ8(inBuf, fmt, idx, gainQ8, fScaleQ8, i1, q1);
+                    di = i1 - i0;
+                    dq = q1 - q0;
+                }
+                const int32_t fracQ15 = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
+                iArr[k] = (i0 + ((di * fracQ15) >> 15)) >> 8;
+                qArr[k] = (q0 + ((dq * fracQ15) >> 15)) >> 8;
+                pos += stepQ32;
+            }
+
+            sI = _mm256_load_si256(reinterpret_cast<const __m256i*>(iArr));
+            sQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(qArr));
+        }
+
+        __m256i vSin = evalSinQ15Avx2(pVec);
+        __m256i vCos = evalSinQ15Avx2(_mm256_add_epi32(pVec, quarterPi));
+
+        __m256i iPart = _mm256_mullo_epi32(sI, vCos);
+        __m256i qPart = _mm256_mullo_epi32(sQ, vSin);
+        __m256i sumQ15 = invertQ ? _mm256_add_epi32(iPart, qPart)
+                                 : _mm256_sub_epi32(iPart, qPart);
+
+        if (qMode == QuantMode::Truncate) {
+            pack8Int32ToInt8Avx2(_mm256_srai_epi32(sumQ15, 15), outDac + generated);
+        } else if (qMode == QuantMode::TpdfDither) {
+            const __m256i ditherBias = nextTpdfRoundingBiasQ15Avx2(rngVec);
+            pack8Int32ToInt8Avx2(_mm256_srai_epi32(_mm256_add_epi32(sumQ15, ditherBias), 15), outDac + generated);
+        } else {
+            // Vectorized interpolation + NCO above, sequential multiplier-free error feedback on 8 Q15 outputs
+            alignas(32) int32_t rfQ15[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(rfQ15), sumQ15);
+            for (int k = 0; k < 8; ++k) {
+                outDac[generated + k] = quantizeQ15NoiseShaped(rfQ15[k], shapeBand, rng, err1, err2);
+            }
+        }
+
+        pVec = _mm256_add_epi32(pVec, step8);
+        generated += 8;
+    }
+
+    if (qMode == QuantMode::TpdfDither) {
+        const uint32_t lane0 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(rngVec)));
+        rng = (lane0 != 0) ? lane0 : 0x9E3779B9u;
+    }
+
+    phase += static_cast<uint32_t>(generated) * ncoStep;
+    posQ32 = pos;
+    ncoPhase = phase;
+    qState.rng = rng;
+    qState.err1I = err1;
+    qState.err2I = err2;
+
+    if (generated < outMax && posQ32 < endPosQ32) {
+        generated += mixLinearInterpNcoScalar(
+            inBuf, fmt, inCount, outDac + generated, outMax - generated,
+            posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, qMode, qState, inputDone);
+    } else if (posQ32 >= endPosQ32) {
+        loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
+        posQ32 -= endPosQ32;
+        inputDone = true;
+    } else {
+        inputDone = false;
+    }
+
+    return generated;
+}
+#endif
+
+inline size_t mixLinearInterpNco(
+    const void* inBuf,
+    ResamplerInputFmt fmt,
+    size_t inCount,
+    int8_t* outDac,
+    size_t outMax,
+    uint64_t& posQ32,
+    uint64_t stepQ32,
+    int32_t& prevI,
+    int32_t& prevQ,
+    uint32_t& ncoPhase,
+    uint32_t ncoStep,
+    int32_t gainQ8,
+    bool invertQ,
+    QuantMode qMode,
+    QuantState& qState,
+    bool& inputDone) noexcept
+{
+#ifdef FL2K_HAVE_X86_AVX2_TARGET
+    if (cpuHasAvx2()) {
+        return mixLinearInterpNcoAvx2(
+            inBuf, fmt, inCount, outDac, outMax,
+            posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, qMode, qState, inputDone);
+    }
+#endif
+    return mixLinearInterpNcoScalar(
+        inBuf, fmt, inCount, outDac, outMax,
+        posQ32, stepQ32, prevI, prevQ, ncoPhase, ncoStep, gainQ8, invertQ, qMode, qState, inputDone);
+}
+
+// ---------------- CONTINUOUS LINEAR RESAMPLER FOR BASEBAND DUAL-IQ ----------------
+
+inline size_t mixLinearInterpDualIqScalar(
+    const void* inBuf,
+    ResamplerInputFmt fmt,
+    size_t inCount,
+    int8_t* outG,
+    int8_t* outB,
+    size_t outMax,
+    uint64_t& posQ32,
+    uint64_t stepQ32,
+    int32_t& prevI,
+    int32_t& prevQ,
+    int32_t gainQ8,
+    QuantMode qMode,
+    QuantState& qState,
+    bool& inputDone) noexcept
+{
+    if (inCount == 0) {
+        inputDone = true;
+        return 0;
+    }
+    if (outMax == 0) {
+        inputDone = false;
+        return 0;
+    }
+
+    const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
+    const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
+    uint64_t pos = posQ32;
+    uint32_t rng = qState.rng;
+    int32_t e1I = qState.err1I, e2I = qState.err2I;
+    int32_t e1Q = qState.err1Q, e2Q = qState.err2Q;
+    size_t generated = 0;
+
+    size_t cachedIdx = ~static_cast<size_t>(0);
+    int32_t i0 = prevI, q0 = prevQ, i1 = prevI, q1 = prevQ;
+
+    while (generated < outMax && pos < endPosQ32) {
+        const size_t idx = static_cast<size_t>(pos >> 32);
+        if (idx != cachedIdx) {
+            cachedIdx = idx;
+            if (idx == 0) {
+                i0 = prevI;
+                q0 = prevQ;
+            } else {
+                loadResamplerSampleQ8(inBuf, fmt, idx - 1, gainQ8, fScaleQ8, i0, q0);
+            }
+            loadResamplerSampleQ8(inBuf, fmt, idx, gainQ8, fScaleQ8, i1, q1);
+        }
+
+        const int32_t fracQ15 = static_cast<int32_t>((pos >> 17) & 0x7FFFu);
+        // Retain Q15 precision (curQ8 << 7) so dither and DC high-pass noise shaping act on sub-LSB bits
+        const int32_t curIQ15 = (i0 + (((i1 - i0) * fracQ15) >> 15)) << 7;
+        const int32_t curQQ15 = (q0 + (((q1 - q0) * fracQ15) >> 15)) << 7;
+
+        if (qMode == QuantMode::NoiseShaping) {
+            // Baseband dual_iq centers signal around 0 Hz -> band 0 (H(z) = 1 - z^-1 high-pass NTF)
+            outG[generated] = quantizeQ15NoiseShaped(curIQ15, 0, rng, e1I, e2I);
+            outB[generated] = quantizeQ15NoiseShaped(curQQ15, 0, rng, e1Q, e2Q);
+        } else if (qMode == QuantMode::TpdfDither) {
+            outG[generated] = clampS8((curIQ15 + nextTpdfQ15Scalar(rng) + 16384) >> 15);
+            outB[generated] = clampS8((curQQ15 + nextTpdfQ15Scalar(rng) + 16384) >> 15);
+        } else {
+            outG[generated] = clampS8(curIQ15 >> 15);
+            outB[generated] = clampS8(curQQ15 >> 15);
+        }
+        ++generated;
+        pos += stepQ32;
+    }
+
+    if (pos >= endPosQ32) {
+        loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
+        pos -= endPosQ32;
+        inputDone = true;
+    } else {
+        inputDone = false;
+    }
+
+    posQ32 = pos;
+    qState.rng = rng;
+    qState.err1I = e1I;
+    qState.err2I = e2I;
+    qState.err1Q = e1Q;
+    qState.err2Q = e2Q;
+    return generated;
+}
+
+#ifdef FL2K_HAVE_X86_AVX2_TARGET
+__attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
+    const void* inBuf,
+    ResamplerInputFmt fmt,
+    size_t inCount,
+    int8_t* outG,
+    int8_t* outB,
+    size_t outMax,
+    uint64_t& posQ32,
+    uint64_t stepQ32,
+    int32_t& prevI,
+    int32_t& prevQ,
+    int32_t gainQ8,
+    QuantMode qMode,
+    QuantState& qState,
+    bool& inputDone) noexcept
+{
+    if (inCount == 0) {
+        inputDone = true;
+        return 0;
+    }
+    if (outMax == 0) {
+        inputDone = false;
+        return 0;
+    }
+
+    const float fScaleQ8 = 127.0f * static_cast<float>(gainQ8);
+    const uint64_t endPosQ32 = static_cast<uint64_t>(inCount) << 32;
+    uint64_t pos = posQ32;
+    uint32_t rng = qState.rng;
+    int32_t e1I = qState.err1I, e2I = qState.err2I;
+    int32_t e1Q = qState.err1Q, e2Q = qState.err2Q;
+    __m256i rngVec = initRngVecAvx2(rng);
+    size_t generated = 0;
+
+    const uint64_t s1 = stepQ32;
+    const uint64_t s2 = stepQ32 * 2ULL;
+    const uint64_t s3 = stepQ32 * 3ULL;
+    const uint64_t s4 = stepQ32 * 4ULL;
+    const uint64_t s5 = stepQ32 * 5ULL;
+    const uint64_t s6 = stepQ32 * 6ULL;
+    const uint64_t s7 = stepQ32 * 7ULL;
+    const uint64_t s8 = stepQ32 * 8ULL;
+
+    size_t cachedIdx = ~static_cast<size_t>(0);
+    int32_t i0 = prevI, q0 = prevQ, di = 0, dq = 0;
+
+    while (generated + 8 <= outMax && (pos + s7) < endPosQ32) {
+        __m256i curIQ8, curQQ8;
+        const size_t idx0 = static_cast<size_t>(pos >> 32);
+        const size_t idx7 = static_cast<size_t>((pos + s7) >> 32);
+
+        if (idx0 == idx7) {
+            if (idx0 != cachedIdx) {
+                cachedIdx = idx0;
+                if (idx0 == 0) {
+                    i0 = prevI;
+                    q0 = prevQ;
+                } else {
+                    loadResamplerSampleQ8(inBuf, fmt, idx0 - 1, gainQ8, fScaleQ8, i0, q0);
+                }
+                int32_t i1, q1;
+                loadResamplerSampleQ8(inBuf, fmt, idx0, gainQ8, fScaleQ8, i1, q1);
+                di = i1 - i0;
+                dq = q1 - q0;
+            }
+
+            const __m256i vFrac = _mm256_setr_epi32(
+                static_cast<int32_t>((pos >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s1) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s2) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s3) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s4) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s5) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s6) >> 17) & 0x7FFFu),
+                static_cast<int32_t>(((pos + s7) >> 17) & 0x7FFFu));
+
+            const __m256i vI0 = _mm256_set1_epi32(i0);
+            const __m256i vQ0 = _mm256_set1_epi32(q0);
+            const __m256i vDi = _mm256_set1_epi32(di);
+            const __m256i vDq = _mm256_set1_epi32(dq);
+
+            curIQ8 = _mm256_add_epi32(vI0, _mm256_srai_epi32(_mm256_mullo_epi32(vDi, vFrac), 15));
+            curQQ8 = _mm256_add_epi32(vQ0, _mm256_srai_epi32(_mm256_mullo_epi32(vDq, vFrac), 15));
             pos += s8;
         } else {
             alignas(32) int32_t baseI[8];
@@ -1178,23 +1626,49 @@ __attribute__((target("avx2"))) inline size_t mixLinearInterpDualIqAvx2(
             const __m256i vDiffI = _mm256_load_si256(reinterpret_cast<const __m256i*>(diffI));
             const __m256i vDiffQ = _mm256_load_si256(reinterpret_cast<const __m256i*>(diffQ));
 
-            curI = _mm256_srai_epi32(
-                _mm256_add_epi32(vBaseI, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffI, vFrac), 15)), 8);
-            curQ = _mm256_srai_epi32(
-                _mm256_add_epi32(vBaseQ, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffQ, vFrac), 15)), 8);
+            curIQ8 = _mm256_add_epi32(vBaseI, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffI, vFrac), 15));
+            curQQ8 = _mm256_add_epi32(vBaseQ, _mm256_srai_epi32(_mm256_mullo_epi32(vDiffQ, vFrac), 15));
         }
 
-        pack8Int32ToInt8Avx2(curI, outG + generated);
-        pack8Int32ToInt8Avx2(curQ, outB + generated);
+        if (qMode == QuantMode::Truncate) {
+            pack8Int32ToInt8Avx2(_mm256_srai_epi32(curIQ8, 8), outG + generated);
+            pack8Int32ToInt8Avx2(_mm256_srai_epi32(curQQ8, 8), outB + generated);
+        } else if (qMode == QuantMode::TpdfDither) {
+            const __m256i curIQ15 = _mm256_slli_epi32(curIQ8, 7);
+            const __m256i curQQ15 = _mm256_slli_epi32(curQQ8, 7);
+            const __m256i dI = nextTpdfRoundingBiasQ15Avx2(rngVec);
+            const __m256i dQ = nextTpdfRoundingBiasQ15Avx2(rngVec);
+            pack8Int32ToInt8Avx2(_mm256_srai_epi32(_mm256_add_epi32(curIQ15, dI), 15), outG + generated);
+            pack8Int32ToInt8Avx2(_mm256_srai_epi32(_mm256_add_epi32(curQQ15, dQ), 15), outB + generated);
+        } else {
+            alignas(32) int32_t iQ15[8];
+            alignas(32) int32_t qQ15[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(iQ15), _mm256_slli_epi32(curIQ8, 7));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(qQ15), _mm256_slli_epi32(curQQ8, 7));
+            for (int k = 0; k < 8; ++k) {
+                outG[generated + k] = quantizeQ15NoiseShaped(iQ15[k], 0, rng, e1I, e2I);
+                outB[generated + k] = quantizeQ15NoiseShaped(qQ15[k], 0, rng, e1Q, e2Q);
+            }
+        }
         generated += 8;
     }
 
+    if (qMode == QuantMode::TpdfDither) {
+        const uint32_t lane0 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(rngVec)));
+        rng = (lane0 != 0) ? lane0 : 0x9E3779B9u;
+    }
+
     posQ32 = pos;
+    qState.rng = rng;
+    qState.err1I = e1I;
+    qState.err2I = e2I;
+    qState.err1Q = e1Q;
+    qState.err2Q = e2Q;
 
     if (generated < outMax && posQ32 < endPosQ32) {
         generated += mixLinearInterpDualIqScalar(
             inBuf, fmt, inCount, outG + generated, outB + generated, outMax - generated,
-            posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
+            posQ32, stepQ32, prevI, prevQ, gainQ8, qMode, qState, inputDone);
     } else if (posQ32 >= endPosQ32) {
         loadResamplerSampleQ8(inBuf, fmt, inCount - 1, gainQ8, fScaleQ8, prevI, prevQ);
         posQ32 -= endPosQ32;
@@ -1219,18 +1693,20 @@ inline size_t mixLinearInterpDualIq(
     int32_t& prevI,
     int32_t& prevQ,
     int32_t gainQ8,
+    QuantMode qMode,
+    QuantState& qState,
     bool& inputDone) noexcept
 {
 #ifdef FL2K_HAVE_X86_AVX2_TARGET
     if (cpuHasAvx2()) {
         return mixLinearInterpDualIqAvx2(
             inBuf, fmt, inCount, outG, outB, outMax,
-            posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
+            posQ32, stepQ32, prevI, prevQ, gainQ8, qMode, qState, inputDone);
     }
 #endif
     return mixLinearInterpDualIqScalar(
         inBuf, fmt, inCount, outG, outB, outMax,
-        posQ32, stepQ32, prevI, prevQ, gainQ8, inputDone);
+        posQ32, stepQ32, prevI, prevQ, gainQ8, qMode, qState, inputDone);
 }
 
 } // namespace fl2k_dsp

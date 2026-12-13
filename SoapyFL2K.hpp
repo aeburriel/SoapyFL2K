@@ -7,6 +7,7 @@
 #pragma once
 
 #include "Fl2kSharedCore.hpp"
+#include "NcoSimd.hpp"
 #include <SoapySDR/Device.hpp>
 #include <SoapySDR/Formats.hpp>
 #include <SoapySDR/Logger.hpp>
@@ -155,6 +156,7 @@ private:
         std::array<int32_t, 5> hb2HistI { { 0, 0, 0, 0, 0 } };
         std::array<int32_t, 5> hb2HistQ { { 0, 0, 0, 0, 0 } };
         uint32_t activeHbStages { 0 };
+        fl2k_dsp::QuantState quantState { };
     };
 
     uint32_t _devIndex = 0;
@@ -201,6 +203,7 @@ private:
     size_t _writeOffset = 0;
 
     std::atomic<int> _interpMode { static_cast<int>(InterpMode::Auto) };
+    std::atomic<int> _quantMode { static_cast<int>(fl2k_dsp::QuantMode::TpdfDither) };
     std::vector<int32_t> _hbScratchStage1;
     std::vector<int32_t> _hbScratchStage2;
 };

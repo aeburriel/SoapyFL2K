@@ -165,6 +165,15 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
             }
             _interpMode.store(static_cast<int>(imode));
         }
+        if (args.count("quant_mode")) {
+            const std::string& qm = args.at("quant_mode");
+            fl2k_dsp::QuantMode mode = fl2k_dsp::QuantMode::TpdfDither;
+            if (qm == "trunc" || qm == "truncate" || qm == "none")
+                mode = fl2k_dsp::QuantMode::Truncate;
+            else if (qm == "noise_shaping" || qm == "shaped")
+                mode = fl2k_dsp::QuantMode::NoiseShaping;
+            _quantMode.store(static_cast<int>(mode), std::memory_order_relaxed);
+        }
     }
 
     const bool dualIq = _forceDualIq.load(std::memory_order_acquire);
@@ -199,6 +208,7 @@ SoapySDR::Stream* SoapyFL2K::setupStream(
         _chan[ch].hb2HistI.fill(0);
         _chan[ch].hb2HistQ.fill(0);
         _chan[ch].activeHbStages = 0;
+        _chan[ch].quantState.reset(static_cast<uint32_t>(ch + 1));
         updateChannelNco(ch);
     }
 
@@ -295,6 +305,7 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
         _chan[ch].hb2HistI.fill(0);
         _chan[ch].hb2HistQ.fill(0);
         _chan[ch].activeHbStages = 0;
+        _chan[ch].quantState.reset(static_cast<uint32_t>(ch + 1));
         updateChannelNco(ch);
     }
 
@@ -560,6 +571,7 @@ int SoapyFL2K::writeStream(
             }
         }
 
+        const auto qMode = static_cast<fl2k_dsp::QuantMode>(_quantMode.load(std::memory_order_relaxed));
         while (true) {
             int err = ensureSlots();
             if (err < 0)
@@ -589,7 +601,7 @@ int SoapyFL2K::writeStream(
 
                 outGenerated = fl2k_dsp::mixLinearInterpDualIq(
                     prep[0].ptr, prep[0].fmt, prep[0].count, dstI, dstQ, space,
-                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, iqDone);
+                    posQ32, prep[0].stepQ32, pI, pQ, gainQ8, qMode, _chan[0].quantState, iqDone);
 
                 _chan[0].interpPosQ32 = posQ32;
                 _chan[0].prevI = pI;
@@ -626,7 +638,7 @@ int SoapyFL2K::writeStream(
                     const size_t gen = fl2k_dsp::mixLinearInterpNco(
                         prep[logicalCh].ptr, prep[logicalCh].fmt, prep[logicalCh].count,
                         dst, space, posQ32, prep[logicalCh].stepQ32,
-                        pI, pQ, phase, ncoStep, gainQ8, invQ, chDone);
+                        pI, pQ, phase, ncoStep, gainQ8, invQ, qMode, _chan[logicalCh].quantState, chDone);
 
                     _chan[logicalCh].interpPosQ32 = posQ32;
                     _chan[logicalCh].prevI = pI;
