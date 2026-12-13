@@ -69,6 +69,31 @@ inline void copyInvertedToGreenPin(
     }
 }
 
+inline void applyActivePinsFadeIn(
+    Fl2kSharedCore& core,
+    uint8_t pinMask,
+    const std::array<int, SoapyFL2K::MAX_TX_CHANNELS>& curSlot,
+    size_t writeOffset,
+    size_t produced,
+    size_t& fadeInRemaining) noexcept
+{
+    if (fadeInRemaining == 0 || produced == 0)
+        return;
+
+    const size_t rampOffset = SoapyFL2K::TX_RAMP_SAMPLES - fadeInRemaining;
+    const size_t n = std::min(produced, fadeInRemaining);
+
+    for (size_t p = 0; p < SoapyFL2K::MAX_TX_CHANNELS; ++p) {
+        if ((pinMask & (1u << p)) && curSlot[p] >= 0) {
+            int8_t* base = core.pinBufferPtr(p, curSlot[p]);
+            if (base != nullptr && writeOffset + n <= FL2K_BUF_LEN) {
+                fl2k_dsp::applyFadeInInt8(base + writeOffset, n, rampOffset, SoapyFL2K::TX_RAMP_SAMPLES);
+            }
+        }
+    }
+    fadeInRemaining -= n;
+}
+
 } // namespace
 
 std::vector<std::string> SoapyFL2K::getStreamFormats(const int direction, const size_t) const
@@ -276,6 +301,7 @@ int SoapyFL2K::activateStream(SoapySDR::Stream* stream, const int, const long lo
     }
     _curSlot = { -1, -1, -1 };
     _writeOffset = 0;
+    _txFadeInRemaining = TX_RAMP_SAMPLES;
 
     // Freeze pin topology and host sample rate for the lifetime of this active stream
     // to prevent mid-buffer PATH A/B switches and hot-reconfiguration race crashes
@@ -348,12 +374,15 @@ int SoapyFL2K::deactivateStream(SoapySDR::Stream* stream, const int, const long 
     std::lock_guard<std::mutex> writeLock(_writeMutex);
     std::lock_guard<std::mutex> lock(_instMutex);
 
+    _txFadeInRemaining = 0;
     const bool flushPartial = (_writeOffset > 0 && _writeOffset < FL2K_BUF_LEN && !_core->hasDeviceError());
     for (size_t p = 0; p < MAX_TX_CHANNELS; ++p) {
         if (_curSlot[p] >= 0) {
             if (flushPartial) {
                 int8_t* buf = _core->pinBufferPtr(p, _curSlot[p]);
                 if (buf != nullptr) {
+                    const size_t rampLen = std::min<size_t>(_writeOffset, TX_RAMP_SAMPLES);
+                    fl2k_dsp::applyFadeOutInt8(buf + (_writeOffset - rampLen), rampLen);
                     std::memset(buf + _writeOffset, 0, FL2K_BUF_LEN - _writeOffset);
                     _core->commitPinBuffer(p, _curSlot[p]);
                 } else {
@@ -691,6 +720,9 @@ int SoapyFL2K::writeStream(
                 }
             }
 
+            if (_txFadeInRemaining > 0 && outGenerated > 0) {
+                applyActivePinsFadeIn(*_core, pinMask, _curSlot, _writeOffset, outGenerated, _txFadeInRemaining);
+            }
             _writeOffset += outGenerated;
             commitSlotsIfFull();
 
@@ -818,6 +850,9 @@ int SoapyFL2K::writeStream(
             }
         }
 
+        if (_txFadeInRemaining > 0 && chunk > 0) {
+            applyActivePinsFadeIn(*_core, pinMask, _curSlot, _writeOffset, chunk, _txFadeInRemaining);
+        }
         _writeOffset += chunk;
         consumed += chunk;
         commitSlotsIfFull();

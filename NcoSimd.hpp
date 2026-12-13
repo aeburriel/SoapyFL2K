@@ -72,6 +72,36 @@ __attribute__((target("avx2"))) static inline void negateCopyInt8Avx2(
 }
 #endif
 
+// Linear Q16 envelope ramp over int8 DAC samples to suppress wideband key-click transients
+// on TX start (fade-in: rampOffset -> rampOffset + count) and TX stop (fade-out: count -> 0).
+static inline void applyFadeInInt8(
+    int8_t* buf,
+    size_t count,
+    size_t rampOffset,
+    size_t totalRampLen) noexcept
+{
+    if (buf == nullptr || count == 0 || totalRampLen == 0 || rampOffset >= totalRampLen)
+        return;
+
+    const size_t n = std::min(count, totalRampLen - rampOffset);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t gainQ16 = static_cast<int32_t>(((rampOffset + i + 1) << 16) / totalRampLen);
+        buf[i] = clampS8((static_cast<int32_t>(buf[i]) * gainQ16) >> 16);
+    }
+}
+
+static inline void applyFadeOutInt8(int8_t* buf, size_t count) noexcept
+{
+    if (buf == nullptr || count == 0)
+        return;
+
+    for (size_t i = 0; i < count; ++i) {
+        // Scale smoothly from (count - 1)/count down to 0 at the final sample before zero-pad
+        const int32_t gainQ16 = static_cast<int32_t>(((count - 1 - i) << 16) / count);
+        buf[i] = clampS8((static_cast<int32_t>(buf[i]) * gainQ16) >> 16);
+    }
+}
+
 // Fast Q15 fixed-point approximation of sin(2*pi*phase/2^32) and cos(...).
 // Uses a 4th-order minimax-corrected parabola (max error < 0.0009, >60 dB SNR,
 // well above the 49.9 dB quantization floor of an 8-bit DAC).

@@ -27,6 +27,7 @@ public:
     static constexpr double MAX_DUC_HOST_RATE_HZ = 20000000.0; // Default max host I/Q rate (150 MS/s AVX2 DUC up to 20 MS/s)
     static constexpr size_t MAX_TX_CHANNELS = 3;
     static constexpr size_t NUM_RX_CHANNELS = 1;
+    static constexpr size_t TX_RAMP_SAMPLES = 65536; // ~0.44 ms @ 150 MS/s anti-click envelope
 
     explicit SoapyFL2K(const SoapySDR::Kwargs& args);
     ~SoapyFL2K() override;
@@ -209,6 +210,7 @@ private:
     std::atomic<bool> _hasRuntimeSettings { false };
 
     std::array<int, MAX_TX_CHANNELS> _curSlot { -1, -1, -1 };
+    size_t _txFadeInRemaining = 0;
     size_t _writeOffset = 0;
 
     std::atomic<int> _interpMode { static_cast<int>(InterpMode::Auto) };
