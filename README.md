@@ -60,7 +60,7 @@ sudo apt update
 sudo apt install -y build-essential cmake pkgconf git dpkg-dev debhelper devscripts \
     libusb-1.0-0-dev libsoapysdr-dev soapysdr-tools python3-soapysdr
 
-git clone [https://gitea.osmocom.org/sdr/osmo-fl2k.git](https://gitea.osmocom.org/sdr/osmo-fl2k.git) /tmp/osmo-fl2k
+git clone https://gitea.osmocom.org/sdr/osmo-fl2k.git /tmp/osmo-fl2k
 cd /tmp/osmo-fl2k
 
 # Ensure the Debian changelog reflects >= 0.2.1 if building from upstream git master
