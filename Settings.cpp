@@ -548,6 +548,51 @@ SoapySDR::RangeList SoapyFL2K::getSampleRateRange(const int, const size_t) const
     return { SoapySDR::Range(250000.0, maxAllowed) };
 }
 
+std::vector<double> SoapyFL2K::listSampleRates(const int direction, const size_t) const
+{
+    if (direction != SOAPY_SDR_TX) {
+        return { };
+    }
+
+    const double maxAllowed = _allowDirectDacRates ? MAX_DAC_RATE_HZ : MAX_DUC_HOST_RATE_HZ;
+    std::vector<double> rates;
+    for (double r : { 250000.0, 500000.0, 1000000.0, 2000000.0, 2500000.0, 5000000.0, 10000000.0, 20000000.0 }) {
+        if (r <= maxAllowed) {
+            rates.push_back(r);
+        }
+    }
+    return rates;
+}
+
+void SoapyFL2K::setMasterClockRate(const double rate)
+{
+    const double clamped = std::max(10000000.0, std::min(MAX_DAC_RATE_HZ, rate));
+    _dacTargetRate.store(clamped);
+
+    if (!_streamActive.load(std::memory_order_acquire) && _core) {
+        _core->requestDacRate(static_cast<uint32_t>(clamped), _claimedPinMask.load());
+        for (size_t ch = 0; ch < _numTxChannels; ++ch) {
+            updateChannelNco(ch);
+        }
+    }
+}
+
+double SoapyFL2K::getMasterClockRate(void) const
+{
+    if (_core) {
+        const double actual = _core->getActualDacRate();
+        if (actual > 0.0) {
+            return actual;
+        }
+    }
+    return _dacTargetRate.load();
+}
+
+SoapySDR::RangeList SoapyFL2K::getMasterClockRates(void) const
+{
+    return { SoapySDR::Range(10000000.0, MAX_DAC_RATE_HZ) };
+}
+
 void SoapyFL2K::setBandwidth(const int direction, const size_t channel, const double bw)
 {
     const double clamped = (bw <= 0.0) ? 0.0 : std::max(10000.0, std::min(MAX_DAC_RATE_HZ, bw));

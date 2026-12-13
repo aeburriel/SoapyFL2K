@@ -106,6 +106,12 @@ public:
     void setSampleRate(const int direction, const size_t channel, const double rate) override;
     double getSampleRate(const int direction, const size_t channel) const override;
     SoapySDR::RangeList getSampleRateRange(const int direction, const size_t channel) const override;
+    std::vector<double> listSampleRates(const int direction, const size_t channel) const override;
+
+    // Master Clock API (physical FL2000 DAC clock)
+    void setMasterClockRate(const double rate) override;
+    double getMasterClockRate(void) const override;
+    SoapySDR::RangeList getMasterClockRates(void) const override;
 
     void setBandwidth(const int direction, const size_t channel, const double bw) override;
     double getBandwidth(const int direction, const size_t channel) const override;

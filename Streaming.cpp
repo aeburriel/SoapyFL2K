@@ -26,8 +26,7 @@ inline int32_t combineGainAndSincQ8(int32_t gainQ8, int32_t sincCompQ8) noexcept
 }
 
 #if defined(__AVX2__)
-__attribute__((target("avx2")))
-inline void convertCs16ToCf32Avx2(const int16_t* __restrict src, float* __restrict dst, size_t numIqElems) noexcept
+__attribute__((target("avx2"))) inline void convertCs16ToCf32Avx2(const int16_t* __restrict src, float* __restrict dst, size_t numIqElems) noexcept
 {
     const size_t totalScalars = numIqElems * 2; // Interleaved I, Q
     const __m256 invScale = _mm256_set1_ps(1.0f / 32768.0f);
